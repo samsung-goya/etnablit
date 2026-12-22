@@ -45,7 +45,7 @@ static void check(const char *what, int ret)
 static int compose(bool use_gles, unsigned frame, int *fence)
 {
 	etnablit_layer layers[Scene::kMaxLayers];
-	etnablit_frame f = {&target, 0, layers, 0};
+	etnablit_frame f = {&target, 0, layers, 0, false};
 	f.num_layers = scene.layers(frame, layers);
 	return use_gles ? gles.compose(&f, fence) : etnablit_compose(eb, &f, fence);
 }

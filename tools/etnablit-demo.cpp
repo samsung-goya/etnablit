@@ -2,6 +2,11 @@
 // Shows the animated scene on the screen, one new frame per refresh.
 //   etnablit-demo [--gles | --gles-native] [seconds]
 // --gles-native: the layers are already in the GPU's own layout, the best case for GLES
+//
+// Or plays an H.264 file with controls over it that come and go.
+//   etnablit-demo --video FILE [--video-gpu] [--ui none|still|fade] [seconds]
+// The display shows the decoder's buffers itself, and the GPU only draws the controls,
+// when they change. --video-gpu: the GPU draws the video too, to compare.
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -10,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 
+#include <drm/drm_fourcc.h>
 #include <unistd.h>
 
 #include "device.h"
@@ -18,6 +24,7 @@
 #ifdef HAVE_GLES
 #include "gles.h"
 #endif
+#include "player.h"
 #include "scene.h"
 
 static volatile sig_atomic_t stop;
@@ -39,16 +46,29 @@ int main(int argc, char **argv)
 {
 	bool use_gles = false, native = false;
 	double length = 0;	// 0: until stopped
+	const char *video = nullptr;
+	bool video_gpu = false;
+	PlayerUi ui = PlayerUi::kFade;
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--gles"))
 			use_gles = true;
 		else if (!strcmp(argv[i], "--gles-native"))
 			use_gles = native = true;
-		else
+		else if (!strcmp(argv[i], "--video") && i + 1 < argc)
+			video = argv[++i];
+		else if (!strcmp(argv[i], "--video-gpu"))
+			video_gpu = true;
+		else if (!strcmp(argv[i], "--ui") && i + 1 < argc) {
+			i++;
+			ui = !strcmp(argv[i], "none") ? PlayerUi::kNone :
+			     !strcmp(argv[i], "still") ? PlayerUi::kStill : PlayerUi::kFade;
+		} else
 			length = atof(argv[i]);
 	}
 	signal(SIGINT, [](int) { stop = 1; });
 	signal(SIGTERM, [](int) { stop = 1; });
+	if (video)
+		return play_video(video, video_gpu, ui, length, &stop);
 
 	Display display;
 	eb2d::Device dev;
@@ -61,7 +81,7 @@ int main(int argc, char **argv)
 	if (ret)
 		return fail("no usable screen", ret);
 	for (int i = 0; i < 2; i++)
-		if ((ret = display.create_buffer(&screen[i], &fb[i])))
+		if ((ret = display.create_buffer(&screen[i], &fb[i], DRM_FORMAT_XRGB8888)))
 			return fail("screen buffer", ret);
 	if ((ret = dev.open(nullptr)) || (ret = etnablit_open(nullptr, &eb)))
 		return fail("GPU", ret);
@@ -81,7 +101,7 @@ int main(int argc, char **argv)
 	int shown = -1;		// signals when the last frame is on the screen
 	while (!stop && (!start || !length || last - start < length)) {
 		etnablit_layer layers[Scene::kMaxLayers];
-		etnablit_frame f = {&screen[frame & 1], 0, layers, 0};
+		etnablit_frame f = {&screen[frame & 1], 0, layers, 0, false};
 		f.num_layers = scene.layers(frame, layers);
 		// This buffer is still on the screen until then, so the GPU has to wait
 		layers[0].acquire_fence = shown;

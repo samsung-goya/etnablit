@@ -67,7 +67,7 @@ static int compose(etnablit *eb, int acquire)
 	l.dst = {0, 0, 1024, 600};
 	l.alpha = 255;
 	l.acquire_fence = acquire;
-	etnablit_frame f = {&target, 0, &l, 1};
+	etnablit_frame f = {&target, 0, &l, 1, false};
 	int done = -1;
 	int ret = etnablit_compose(eb, &f, &done);
 	if (ret)
@@ -91,7 +91,7 @@ int main()
 	target = image();
 	unrelated = image();
 	for (int i = 0; i < 2; i++) {
-		ret = display.create_buffer(&screen[i], &fb[i]);
+		ret = display.create_buffer(&screen[i], &fb[i], DRM_FORMAT_XRGB8888);
 		if (!ret)
 			ret = etnablit_fill(a, &screen[i], nullptr, 0xff203040, nullptr);
 		if (ret)

@@ -28,8 +28,16 @@ static int xioctl(int fd, unsigned long req, void *arg)
 
 Display::~Display()
 {
-	if (fd_ >= 0)
-		close(fd_);	// frees the buffers and brings the text console back
+	if (fd_ < 0)
+		return;
+	if (video_below_) {
+		// The order outlives us, and other programs may expect the usual one
+		video_below_ = false;
+		Update off;
+		off.set_ui = off.set_video = true;
+		submit(off, false, nullptr);
+	}
+	close(fd_);	// frees the buffers and brings the text console back
 }
 
 // Returns the id of a property, or 0
@@ -60,7 +68,7 @@ uint32_t Display::property(uint32_t object, uint32_t type, const char *name, uin
 	return 0;
 }
 
-int Display::find_plane(int crtc_index)
+int Display::find_planes(int crtc_index)
 {
 	drm_mode_get_plane_res res = {};
 	int ret = xioctl(fd_, DRM_IOCTL_MODE_GETPLANERESOURCES, &res);
@@ -72,19 +80,21 @@ int Display::find_plane(int crtc_index)
 	if (ret)
 		return ret;
 
+	plane_ = video_plane_ = 0;
 	for (uint32_t id : planes) {
 		drm_mode_get_plane p = {};
 		uint64_t type;
 		p.plane_id = id;
 		if (xioctl(fd_, DRM_IOCTL_MODE_GETPLANE, &p) ||
-		    !(p.possible_crtcs & 1u << crtc_index))
+		    !(p.possible_crtcs & 1u << crtc_index) ||
+		    !property(id, DRM_MODE_OBJECT_PLANE, "type", &type))
 			continue;
-		if (property(id, DRM_MODE_OBJECT_PLANE, "type", &type) && type == 1 /* primary */) {
+		if (type == 1 /* primary */ && !plane_)
 			plane_ = id;
-			return 0;
-		}
+		else if (type == 0 /* overlay */ && !video_plane_)
+			video_plane_ = id;
 	}
-	return -ENODEV;
+	return plane_ ? 0 : -ENODEV;
 }
 
 int Display::find_pipe()
@@ -122,7 +132,7 @@ int Display::find_pipe()
 		if (ret)
 			return ret;
 		for (size_t i = 0; i < crtcs.size(); i++) {
-			if (!(e.possible_crtcs & 1u << i) || find_plane(i))
+			if (!(e.possible_crtcs & 1u << i) || find_planes(i))
 				continue;
 			drm_mode_create_blob blob = {};
 			blob.data = (uintptr_t)&modes[0];
@@ -135,6 +145,8 @@ int Display::find_pipe()
 			mode_blob_ = blob.blob_id;
 			width_ = modes[0].hdisplay;
 			height_ = modes[0].vdisplay;
+			refresh_time_ = modes[0].htotal * modes[0].vtotal /
+					(modes[0].clock * 1e3);
 			return 0;
 		}
 	}
@@ -172,7 +184,7 @@ int Display::open()
 	return -ENODEV;
 }
 
-int Display::create_buffer(etnablit_buffer *b, uint32_t *fb)
+int Display::create_buffer(etnablit_buffer *b, uint32_t *fb, uint32_t format)
 {
 	drm_mode_create_dumb dumb = {};
 	dumb.width = width_;
@@ -189,76 +201,143 @@ int Display::create_buffer(etnablit_buffer *b, uint32_t *fb)
 	if (ret)
 		return ret;
 
-	drm_mode_fb_cmd2 cmd = {};
-	cmd.width = width_;
-	cmd.height = height_;
-	cmd.pixel_format = DRM_FORMAT_XRGB8888;
-	cmd.handles[0] = dumb.handle;
-	cmd.pitches[0] = dumb.pitch;
-	ret = xioctl(fd_, DRM_IOCTL_MODE_ADDFB2, &cmd);
-	if (ret) {
-		close(prime.fd);
-		return ret;
-	}
-
 	*b = {};
 	b->width = width_;
 	b->height = height_;
-	b->format = DRM_FORMAT_XRGB8888;
+	b->format = format;
 	b->fd[0] = prime.fd;
 	b->pitch[0] = dumb.pitch;
+	ret = import(*b, fb);
+	if (ret)
+		close(prime.fd);
+	return ret;
+}
+
+int Display::import(const etnablit_buffer &b, uint32_t *fb)
+{
+	drm_prime_handle prime = {};
+	prime.fd = b.fd[0];
+	int ret = xioctl(fd_, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime);
+	if (ret)
+		return ret;
+
+	drm_mode_fb_cmd2 cmd = {};
+	cmd.width = b.width;
+	cmd.height = b.height;
+	cmd.pixel_format = b.format;
+	for (int i = 0; i < 3 && b.pitch[i]; i++) {
+		cmd.handles[i] = prime.handle;
+		cmd.pitches[i] = b.pitch[i];
+		cmd.offsets[i] = b.offset[i];
+	}
+	ret = xioctl(fd_, DRM_IOCTL_MODE_ADDFB2, &cmd);
 	*fb = cmd.fb_id;
+	return ret;
+}
+
+int Display::use_video_plane()
+{
+	const uint32_t P = DRM_MODE_OBJECT_PLANE;
+	if (!video_plane_ || !property(plane_, P, "zpos", nullptr) ||
+	    !property(video_plane_, P, "zpos", nullptr) ||
+	    !property(plane_, P, "pixel blend mode", nullptr) ||
+	    !property(video_plane_, P, "COLOR_ENCODING", nullptr))
+		return -EOPNOTSUPP;
+	video_below_ = true;
 	return 0;
 }
 
 int Display::show(uint32_t fb, int in_fence, int *out_fence)
 {
+	Update u;
+	u.set_ui = true;
+	u.ui_fb = fb;
+	u.ui_fence = in_fence;
+	return commit(u, out_fence);
+}
+
+int Display::submit(const Update &u, bool test, int *out_fence)
+{
 	const uint32_t P = DRM_MODE_OBJECT_PLANE, C = DRM_MODE_OBJECT_CRTC;
+	std::vector<uint32_t> objects, counts, ids;
+	std::vector<uint64_t> values;
 	int32_t fence = -1;
-	// grouped by object, as the kernel wants them
-	const struct {
-		uint32_t object, type;
-		const char *name;
-		uint64_t value;
-	} props[kProps] = {
-		{plane_, P, "FB_ID", fb},
-		{plane_, P, "IN_FENCE_FD", (uint64_t)(int64_t)in_fence},
-		{plane_, P, "CRTC_ID", crtc_},
-		{plane_, P, "SRC_X", 0},
-		{plane_, P, "SRC_Y", 0},
-		{plane_, P, "SRC_W", (uint64_t)width_ << 16},
-		{plane_, P, "SRC_H", (uint64_t)height_ << 16},
-		{plane_, P, "CRTC_X", 0},
-		{plane_, P, "CRTC_Y", 0},
-		{plane_, P, "CRTC_W", width_},
-		{plane_, P, "CRTC_H", height_},
-		{crtc_, C, "OUT_FENCE_PTR", (uintptr_t)&fence},
-		{crtc_, C, "MODE_ID", mode_blob_},
-		{crtc_, C, "ACTIVE", 1},
-		{connector_, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtc_},
+	bool missing = false;
+
+	// The kernel wants the properties grouped by object
+	auto set = [&](uint32_t object, uint32_t type, const char *name, uint64_t value) {
+		auto k = std::find_if(known_.begin(), known_.end(), [&](const Known &k) {
+			return k.object == object && !strcmp(k.name, name);
+		});
+		if (k == known_.end())
+			k = known_.insert(k, {object, name, property(object, type, name, nullptr)});
+		missing |= !k->id;
+		if (objects.empty() || objects.back() != object) {
+			objects.push_back(object);
+			counts.push_back(0);
+		}
+		counts.back()++;
+		ids.push_back(k->id);
+		values.push_back(value);
 	};
-	uint32_t objects[] = {plane_, crtc_, connector_}, counts[] = {11, 3, 1};
-	uint64_t values[kProps];
-	for (int i = 0; i < kProps; i++) {
-		values[i] = props[i].value;
-		if (!prop_ids_[i])
-			prop_ids_[i] = property(props[i].object, props[i].type, props[i].name,
-						nullptr);
-		if (!prop_ids_[i])
-			return -ENOENT;
+	auto set_plane = [&](uint32_t plane, uint32_t fb, const etnablit_rect &crop,
+			     const etnablit_rect &dst) {
+		set(plane, P, "FB_ID", fb);
+		set(plane, P, "CRTC_ID", fb ? crtc_ : 0);
+		if (!fb)
+			return;
+		set(plane, P, "SRC_X", (uint64_t)crop.left << 16);
+		set(plane, P, "SRC_Y", (uint64_t)crop.top << 16);
+		set(plane, P, "SRC_W", (uint64_t)(crop.right - crop.left) << 16);
+		set(plane, P, "SRC_H", (uint64_t)(crop.bottom - crop.top) << 16);
+		set(plane, P, "CRTC_X", (uint64_t)(int64_t)dst.left);
+		set(plane, P, "CRTC_Y", (uint64_t)(int64_t)dst.top);
+		set(plane, P, "CRTC_W", dst.right - dst.left);
+		set(plane, P, "CRTC_H", dst.bottom - dst.top);
+	};
+
+	if (u.set_ui) {
+		const etnablit_rect all = {0, 0, (int)width_, (int)height_};
+		set_plane(plane_, u.ui_fb, all, all);
+		if (u.ui_fb)
+			set(plane_, P, "IN_FENCE_FD", (uint64_t)(int64_t)u.ui_fence);
 	}
+	if (u.set_ui && (video_below_ || u.set_video)) {
+		set(plane_, P, "zpos", video_below_);
+		set(plane_, P, "pixel blend mode", 1 /* Coverage */);
+	}
+	if (u.set_video) {
+		set_plane(video_plane_, u.video_fb, u.crop, u.dst);
+		set(video_plane_, P, "zpos", !video_below_);
+		if (u.video_fb)
+			set(video_plane_, P, "COLOR_ENCODING", u.bt709 /* 0: BT.601 */);
+	}
+	if (out_fence)
+		set(crtc_, C, "OUT_FENCE_PTR", (uintptr_t)&fence);
+	if (!mode_set_) {
+		set(crtc_, C, "MODE_ID", mode_blob_);
+		set(crtc_, C, "ACTIVE", 1);
+		set(connector_, DRM_MODE_OBJECT_CONNECTOR, "CRTC_ID", crtc_);
+	}
+	if (missing)
+		return -ENOENT;
 
 	drm_mode_atomic req = {};
-	req.flags = mode_set_ ? DRM_MODE_ATOMIC_NONBLOCK : DRM_MODE_ATOMIC_ALLOW_MODESET;
-	req.count_objs = 3;
-	req.objs_ptr = (uintptr_t)objects;
-	req.count_props_ptr = (uintptr_t)counts;
-	req.props_ptr = (uintptr_t)prop_ids_;
-	req.prop_values_ptr = (uintptr_t)values;
+	req.flags = test ? DRM_MODE_ATOMIC_TEST_ONLY : 0;
+	if (!mode_set_)
+		req.flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+	else if (out_fence)
+		req.flags |= DRM_MODE_ATOMIC_NONBLOCK;
+	req.count_objs = objects.size();
+	req.objs_ptr = (uintptr_t)objects.data();
+	req.count_props_ptr = (uintptr_t)counts.data();
+	req.props_ptr = (uintptr_t)ids.data();
+	req.prop_values_ptr = (uintptr_t)values.data();
 	int ret = xioctl(fd_, DRM_IOCTL_MODE_ATOMIC, &req);
-	if (!ret)
+	if (!ret && !test)
 		mode_set_ = true;
-	*out_fence = ret ? -1 : fence;
+	if (out_fence)
+		*out_fence = ret ? -1 : fence;
 	return ret;
 }
 

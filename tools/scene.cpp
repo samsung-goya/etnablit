@@ -81,6 +81,19 @@ static int draw(Device &dev, etnablit_buffer *b, int w, int h, uint32_t format, 
 	return ret;
 }
 
+static int draw_dialog(Device &dev, etnablit_buffer *b)
+{
+	return draw(dev, b, 512, 280, DRM_FORMAT_ARGB8888, [](Painter &p) {
+		for (int i = 0; i < 12; i++)	// shadow
+			p.rect(i, i, p.w - 2 * i, p.h - 2 * i, 20, 0x0c000000);
+		p.rect(12, 12, p.w - 24, p.h - 24, 12, 0xffffffff);
+		p.text(40, 44, 26, 300, 0xff202020);
+		for (int i = 0; i < 3; i++)
+			p.text(40, 100 + i * 28, 16, 420, 0xff606060);
+		p.rect(p.w - 160, p.h - 76, 120, 40, 6, 0xff2070d0);
+	});
+}
+
 int Scene::create(Device &dev, int width, int height)
 {
 	width_ = width;
@@ -120,31 +133,30 @@ int Scene::create(Device &dev, int width, int height)
 				p.rect(p.w / 2 + i * 160 - 12, 12, 24, 24, i ? 4 : 12, 0xffffffff);
 		});
 	if (!ret)
-		ret = draw(dev, &dialog_, 512, 280, DRM_FORMAT_ARGB8888, [](Painter &p) {
-			for (int i = 0; i < 12; i++)	// shadow
-				p.rect(i, i, p.w - 2 * i, p.h - 2 * i, 20, 0x0c000000);
-			p.rect(12, 12, p.w - 24, p.h - 24, 12, 0xffffffff);
-			p.text(40, 44, 26, 300, 0xff202020);
-			for (int i = 0; i < 3; i++)
-				p.text(40, 100 + i * 28, 16, 420, 0xff606060);
-			p.rect(p.w - 160, p.h - 76, 120, 40, 6, 0xff2070d0);
-		});
+		ret = draw_dialog(dev, &dialog_);
 	return ret;
+}
+
+// Part of a buffer, or a solid colour, at x, y
+static etnablit_layer layer(const etnablit_buffer *b, int left, int top, int x, int y, int w,
+			    int h)
+{
+	etnablit_layer l = {};
+	l.buffer = b;
+	l.crop = {(float)left, (float)top, (float)left + w, (float)top + h};
+	l.dst = {x, y, x + w, y + h};
+	l.blend = ETNABLIT_BLEND_PREMULTIPLIED;
+	l.alpha = 255;
+	l.acquire_fence = -1;
+	return l;
 }
 
 int Scene::layers(unsigned frame, etnablit_layer *out) const
 {
 	int n = 0;
-	auto add = [&](const etnablit_buffer *b, int left, int top, int x, int y, int w, int h) {
-		etnablit_layer &l = out[n++];
-		l = {};
-		l.buffer = b;
-		l.crop = {(float)left, (float)top, (float)left + w, (float)top + h};
-		l.dst = {x, y, x + w, y + h};
-		l.blend = ETNABLIT_BLEND_PREMULTIPLIED;
-		l.alpha = 255;
-		l.acquire_fence = -1;
-		return &l;
+	auto add = [&](auto... args) {
+		out[n] = layer(args...);
+		return &out[n++];
 	};
 	// goes from 0 to range and back
 	auto swing = [&](int range, int step) {
@@ -167,5 +179,58 @@ int Scene::layers(unsigned frame, etnablit_layer *out) const
 		add(&dialog_, 0, 0, (width_ - 512) / 2, (height_ - 280) / 2, 512, 280)->alpha =
 			alpha;
 	}
+	return n;
+}
+
+Controls::State Controls::at(double seconds)
+{
+	const double t = fmod(seconds, 20);
+	// fades in at start and is gone at end
+	auto fade = [t](double start, double end) {
+		return (uint8_t)lrint(std::clamp(std::min(t - start, end - t) / 0.3, 0., 1.) * 255);
+	};
+	return {fade(4, 16), fade(6, 18), fade(9, 13)};
+}
+
+int Controls::create(Device &dev, int width, int height)
+{
+	width_ = width;
+	height_ = height;
+	srand(2);
+
+	int ret = draw(dev, &bar_, width - 64, 88, DRM_FORMAT_ARGB8888, [](Painter &p) {
+		p.rect(0, 0, p.w, p.h, 20, 0xa0101418);
+		p.rect(32, 24, p.w - 64, 6, 3, 0x60ffffff);
+		p.rect(32, 24, (p.w - 64) / 3, 6, 3, 0xff40a0ff);
+		p.rect(32 + (p.w - 64) / 3 - 9, 18, 18, 18, 9, 0xffffffff);
+		p.rect(p.w / 2 - 12, 46, 8, 28, 2, 0xffffffff);
+		p.rect(p.w / 2 + 4, 46, 8, 28, 2, 0xffffffff);
+		p.text(32, 54, 16, 90, 0xffffffff);
+		p.text(p.w - 122, 54, 16, 90, 0xffffffff);
+	});
+	if (!ret)
+		ret = draw(dev, &subtitle_, 520, 44, DRM_FORMAT_ARGB8888, [](Painter &p) {
+			p.rect(0, 0, p.w, p.h, 6, 0x80000000);
+			p.text(20, 13, 26, p.w - 40, 0xffffffff);
+		});
+	return ret ? ret : draw_dialog(dev, &dialog_);
+}
+
+int Controls::layers(const State &state, etnablit_layer *out) const
+{
+	int n = 0;
+	auto add = [&](const etnablit_buffer &b, int y, uint8_t alpha) {
+		if (!alpha)
+			return;
+		out[n] = layer(&b, 0, 0, (width_ - (int)b.width) / 2, y, b.width, b.height);
+		out[n++].alpha = alpha;
+	};
+	add(subtitle_, height_ - 176, state.subtitle);
+	add(bar_, height_ - 112, state.bar);
+	if (state.dialog) {
+		out[n] = layer(nullptr, 0, 0, 0, 0, width_, height_);
+		out[n++].color = (uint32_t)(state.dialog * 100 / 255) << 24;
+	}
+	add(dialog_, (height_ - 280) / 2, state.dialog);
 	return n;
 }

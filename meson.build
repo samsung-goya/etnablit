@@ -19,6 +19,7 @@ executable('etnablit-info', 'tools/etnablit-info.cpp', link_with: lib,
 gles = [dependency('egl', required: false), dependency('glesv2', required: false)]
 have_gles = gles[0].found() and gles[1].found()
 executable('etnablit-demo', 'tools/etnablit-demo.cpp', 'tools/display.cpp', 'tools/scene.cpp',
+  'tools/player.cpp', 'tools/video.cpp',
   have_gles ? files('tools/gles.cpp') : [], cpp_args: have_gles ? ['-DHAVE_GLES'] : [],
   dependencies: have_gles ? gles : [], link_with: lib, include_directories: [public, private])
 if have_gles
