@@ -50,6 +50,15 @@ int draw(struct etnablit *eb, const struct etnablit_buffer *screen,
 - **Threads:** use a context from one thread at a time.
 - **If a layer cannot be drawn,** draw that layer some other way, for example with OpenGL ES, and pass the result in as one more layer.
 
+### UI above a video plane
+
+If the display can show the video itself, etnablit only has to draw the UI above it, and only when the UI changes:
+
+1. Use a target with 8 bits of alpha, such as `ARGB8888`, and an opaque background.
+2. Where the video is, add a solid layer with colour 0 and `ETNABLIT_BLEND_NONE`. It cuts a hole in the layers below it.
+3. Add the layers above the video, such as controls and subtitles.
+4. Set `straight_alpha` in the frame if the display multiplies by alpha itself (KMS blend mode "Coverage"), as the PXA986 does.
+
 ## What it can draw
 
 | | |
@@ -79,6 +88,14 @@ Measured on the SM-T110 with `etnablit-demo` and `etnablit-bench`: 4 to 6 layers
 | OpenGL ES, layers in the GPU's own layout | 15 ms | 0.8 ms | 60 fps |
 | OpenGL ES, linear layers | 22 to 26 ms | 0.6 to 0.9 ms | 37 fps |
 
+For video, the display plane saves the most. Playing a 1572×1080 H.264 film at 24 fps with `etnablit-demo --video`:
+
+| | GPU switched on |
+|---|---|
+| Video on the overlay plane, nothing above it | never |
+| Video on the overlay plane, controls fading in and out | 14 % of the time |
+| Video drawn by the GPU, same controls | all the time |
+
 On battery, OpenGL ES in its best case (the second row) pulled the battery voltage down 2.1 to 2.5 times as far below a still screen as etnablit did. That compares only the power for drawing, not for the whole tablet, and comes from one 7-minute run.
 
 What matters most is the number of pixels drawn. Parts of a layer hidden behind an opaque one cost nothing, so use `ETNABLIT_BLEND_NONE` or a format without alpha wherever a layer is opaque. A layer scaled in one direction usually needs one pass, and in both directions two.
@@ -86,6 +103,8 @@ What matters most is the number of pixels drawn. Parts of a layer hidden behind 
 ## Kernel
 
 Linux with `etnaviv`. The GC1000 rev 5037 needs a fix that is not upstream: "drm/etnaviv: select the 3D pipe before switching MMUv2 page tables". **Do not use etnablit on this GPU without it:** when several programs use the GPU, a job can draw into another program's memory, or over kernel data. "drm/etnaviv: fix the FE idle wait length" is worth having as well: without it, an idle GPU can take 1 to 2 ms to notice a new job.
+
+To show UI above the PXA986's video plane, the display driver needs "drm/mmp: support a blended primary plane above the overlay", also not upstream.
 
 The kernel does not check 2D commands on GPUs with an MMUv2. etnablit's tests do it instead.
 
@@ -112,6 +131,7 @@ tools/tablet.sh run test_gpu 5         # seconds per random test
 | `test_fence` | composes behind a fence that is still pending; needs the screen |
 | `etnablit-info` | shows the GPU's features |
 | `etnablit-demo [--gles \| --gles-native] [seconds]` | shows an animated screen |
+| `etnablit-demo --video FILE [--video-gpu] [--ui none\|still\|fade] [seconds]` | plays an H.264 file on the overlay plane with controls above it, or with the GPU to compare; needs `ffmpeg` and a V4L2 decoder |
 | `etnablit-bench [--native] [seconds]` | compares with OpenGL ES |
 
 The random tests print a seed. Pass it as the second argument to repeat a run.
@@ -125,12 +145,14 @@ The random tests print a seed. Pass it as the second argument to repeat a run.
 
 ## drm_hwcomposer
 
-[EtnablitBackend.cpp](docs/EtnablitBackend.cpp) is a sketch of a backend, about 330 lines. It compiles against drm_hwcomposer `af35ba1` (December 2026), but it **has never run on Android**.
+[EtnablitBackend.cpp](docs/EtnablitBackend.cpp) is a sketch of a backend, about 460 lines. It compiles against drm_hwcomposer `af35ba1` (December 2026), but it **has never run on Android**.
+
+Video goes straight to an overlay plane if the display accepts it. The other layers, the UI, are merged into one buffer above it, with a hole for the video. Everything else is drawn by the GPU, as before.
 
 It adds two classes and leaves the rest of drm_hwcomposer alone:
 
-1. **`EtnablitPlanner`** runs when SurfaceFlinger asks how each layer will be drawn. It asks `etnablit_can_compose()` and leaves the rest to SurfaceFlinger. SurfaceFlinger draws into one buffer, so the layers between two of its own have to go there too.
-2. **`EtnablitCommitSink`** runs when the frame is shown. It calls `etnablit_compose()` with all layers and SurfaceFlinger's buffer, then commits the result on the primary plane with the GPU's fence.
+1. **`EtnablitPlanner`** runs when SurfaceFlinger asks how each layer will be drawn. It asks `etnablit_can_compose()` and leaves the rest to SurfaceFlinger. SurfaceFlinger draws into one buffer, so the layers between two of its own have to go there too. If there is a YUV layer, the planner first tries it on an overlay plane with a KMS test commit. It draws the video with the GPU if the display refuses, or if SurfaceFlinger needs layers both below and above it.
+2. **`EtnablitCommitSink`** runs when the frame is shown. It calls `etnablit_compose()` with the UI layers and SurfaceFlinger's buffer, then commits the result on the primary plane with the GPU's fence. If only the video changed, it shows the last UI buffer again and the GPU does nothing. A video alone on the screen needs no UI buffer at all.
 
 Release fences need no work: drm_hwcomposer hands out the one that signals when the next frame is on the screen, and by then the GPU has long finished reading.
 
@@ -142,8 +164,8 @@ To try it:
 
 Expect to work on these:
 
-- **Framebuffer errors in the log.** drm_hwcomposer tries to turn every layer into a display framebuffer. The PXA986 display refuses many of them, such as those with alpha. The backend does not need them, but each attempt costs time and a log line. Giving the pipeline an importer that skips layers, as the Qualcomm backend does, would solve it.
-- **Video.** The sketch draws video with the GPU. The PXA986 has an overlay plane for planar YUV. The kernel driver has no way yet to put the UI on top of it, so for now it only suits video with nothing above it.
+- **Framebuffer errors in the log.** drm_hwcomposer tries to turn every layer into a display framebuffer. The PXA986 display refuses some of them, such as NV12 and buffers that are not physically contiguous. The backend does not need them, but each attempt costs time and a log line. Giving the pipeline an importer that skips layers, as the Qualcomm backend does, would solve it.
+- **Video formats.** The PXA986 overlay takes only `YUV420` and `YVU420` in physically contiguous memory, limited range and not rotated. A decoder that gives out NV12 has to be told to use one of these, or the GPU draws the video. There is one overlay, so a second video is always drawn by the GPU.
 - **GPU failures.** If `etnablit_compose()` fails, the frame is dropped. A real backend should send the next one to SurfaceFlinger.
 
 ## Licence
