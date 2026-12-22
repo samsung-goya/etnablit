@@ -176,7 +176,7 @@ static void emit_solid(Stream &s, const Target &t, const etnablit_layer &l,
 
 // Draws an unscaled image
 static void emit_blits(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
-		       const etnablit_rect *rects, size_t count, bool bare)
+		       const Blend &blend, const etnablit_rect *rects, size_t count)
 {
 	const etnablit_buffer &b = *l.buffer;
 	const etnablit_rect &d = l.dst;
@@ -184,7 +184,7 @@ static void emit_blits(Stream &s, const Target &t, const etnablit_layer &l, uint
 	const int32_t bottom = l.crop.bottom;
 
 	set_source(s, b, handle);
-	set_blit(s, t, blend_state(find_format(b.format)->alpha, l, bare), 0xcc, l.transform);
+	set_blit(s, t, blend, 0xcc, l.transform);
 
 	for (size_t i = 0; i < count; i++) {
 		const etnablit_rect &r = rects[i];
@@ -315,8 +315,25 @@ void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const S
 				  blend_state(alpha, layer, bare),
 				  &scaling.passes.back().windows[from], count);
 		else
-			emit_blits(s, t, l, handle, &step.rects[from], count, bare);
+			emit_blits(s, t, l, handle,
+				   blend_state(find_format(l.buffer->format)->alpha, l, bare),
+				   &step.rects[from], count);
 	}
+}
+
+// Divides the target's colours by its alpha, in place. The engine is at most 3 off.
+static void emit_straighten(Stream &s, const Target &t, const std::vector<etnablit_rect> &rects)
+{
+	const int32_t w = t.buffer->width, h = t.buffer->height;
+	Blend divide = {};
+	etnablit_layer l = {};
+
+	divide.multiply = VIVS_DE_COLOR_MULTIPLY_MODES_DST_DEMULTIPLY_ENABLE;
+	l.buffer = t.buffer;
+	l.crop = {0, 0, (float)w, (float)h};
+	l.dst = {0, 0, w, h};
+	s.flush();	// it reads what the layers wrote
+	emit_blits(s, t, l, t.handle, divide, rects.data(), rects.size());
 }
 
 size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps)
@@ -335,21 +352,30 @@ std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<St
 {
 	const Target t = {frame.target, handles.target};
 	std::vector<Stream> jobs(1);
-
-	jobs.back().begin();
-	for (const Step &step : steps) {
+	// the current job, or a new one if that is long enough
+	auto next = [&]() -> Stream & {
 		if (jobs.back().words.size() > kJobWords) {
 			jobs.back().end();
 			jobs.emplace_back();
 			jobs.back().begin();
 		}
-		Stream &s = jobs.back();
+		return jobs.back();
+	};
+
+	jobs.back().begin();
+	for (const Step &step : steps) {
+		Stream &s = next();
 
 		if (step.layer < 0)
 			emit_fill(s, t, step.rects.data(), step.rects.size(), frame.background);
 		else
 			emit_layer(s, t, frame.layers[step.layer], step,
 				   handles.layers[step.layer], handles.scratch);
+	}
+	if (frame.straight_alpha) {
+		const std::vector<etnablit_rect> parts = translucent_parts(frame);
+		if (!parts.empty())
+			emit_straighten(next(), t, parts);
 	}
 	jobs.back().end();
 	return jobs;

@@ -69,6 +69,32 @@ static void check_coverage(const etnablit_frame &f, const std::vector<Step> &pla
 		}
 }
 
+// Every pixel that came out translucent, other than empty ones, must be in exactly one
+// part, and an opaque screen must have none
+static void check_translucent(const etnablit_frame &f, Planes drawn, int n)
+{
+	const int w = f.target->width, h = f.target->height;
+	const std::vector<etnablit_rect> parts = translucent_parts(f);
+	std::vector<uint8_t> times(w * h);
+
+	for (const etnablit_rect &r : parts) {
+		CHECK(r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h, "part outside");
+		for (int y = r.top; y < r.bottom; y++)
+			for (int x = r.left; x < r.right; x++)
+				times[y * w + x]++;
+	}
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			uint32_t v;
+			memcpy(&v, drawn.p[0] + y * f.target->pitch[0] + x * 4, 4);
+			const Color c = unpack(f.target->format, v);
+			CHECK(times[y * w + x] <= 1, "frame %d: %d,%d in two parts", n, x, y);
+			// opaque over opaque can round to 254
+			CHECK(times[y * w + x] || c.a >= 254 || v == 0,
+			      "frame %d: %d,%d is %08x but in no part", n, x, y, v);
+		}
+}
+
 static void random_frames(double seconds)
 {
 	int n = 0, steps = 0;
@@ -117,6 +143,8 @@ static void random_frames(double seconds)
 		}
 		steps += plan.size();
 		CHECK(whole == planned, "frame %d looks different when planned", n);
+		if (r.frame.straight_alpha)
+			check_translucent(r.frame, a, n);
 	}
 	printf("  %d frames, %d steps, at most %zu rectangles in one\n", n, steps, most);
 }
@@ -140,7 +168,7 @@ static void known_plans()
 		opaque({0, 0, 1024, 25}),	// status bar
 		opaque({0, 552, 1024, 600}),	// navigation bar
 	};
-	etnablit_frame f = {&t, 0, l.data(), 4};
+	etnablit_frame f = {&t, 0, l.data(), 4, false};
 	std::vector<Step> p = make_plan(f);
 	CHECK(p.size() == 3 && p[0].layer == 1, "the wallpaper is hidden: %zu steps", p.size());
 	for (const Step &s : p)
@@ -179,6 +207,24 @@ static void known_plans()
 	p = make_plan(f);
 	CHECK(p.size() == 2 && p[0].rects[0].top == 0 && p[1].bare == 0, "other background");
 	f.background = 0;
+
+	// a UI over a video: opaque bars, a hole for the video, a translucent subtitle
+	lay_out(t, 1024, 600, DRM_FORMAT_ARGB8888);
+	l[0] = opaque({0, 0, 1024, 600});
+	l[1] = opaque({0, 12, 1024, 588});
+	l[1].color = 0;		// the hole; replaces what is below
+	l[2] = opaque({300, 500, 700, 550});
+	l[2].blend = ETNABLIT_BLEND_PREMULTIPLIED;
+	l[2].color = 0x80402010;
+	f.layers = l.data();
+	f.num_layers = 2;
+	CHECK(translucent_parts(f).empty(), "an empty hole needs no correction");
+	f.num_layers = 3;
+	std::vector<etnablit_rect> parts = translucent_parts(f);
+	CHECK(parts.size() == 1 && parts[0].left == 300 && parts[0].top == 500 &&
+	      parts[0].right == 700 && parts[0].bottom == 550, "subtitle: %zu parts",
+	      parts.size());
+	lay_out(t, 1024, 600, DRM_FORMAT_XRGB8888);
 
 	// outside the target
 	l[0] = opaque({2000, 0, 2100, 50});

@@ -235,7 +235,7 @@ static void bad_arguments()
 	l.dst = ok;
 	l.alpha = 255;
 	l.acquire_fence = -1;
-	etnablit_frame f = {&im.b, 0, &l, 1};
+	etnablit_frame f = {&im.b, 0, &l, 1, false};
 	CHECK(etnablit_can_compose(eb, &f, nullptr), "the description alone looks fine");
 	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "past the end of a layer");
 	b = im.b;
@@ -277,9 +277,11 @@ static int steps(int tolerance, int bits)
 	return bits ? tolerance * (255 / ((1 << bits) - 1)) + (tolerance && bits < 8) : 255;
 }
 
-// Tolerances are in units of 8 bit colour, before rounding to the target's format
+// Tolerances are in units of 8 bit colour, before rounding to the target's format.
+// straight: the image has straight alpha, but `want` does not. They are compared as the
+// display would show them, because dividing by a low alpha enlarges any difference.
 static Difference compare(const Image &im, const std::vector<uint8_t> &want, int color_tolerance,
-			  int alpha_tolerance)
+			  int alpha_tolerance, bool straight = false)
 {
 	const uint32_t f = im.b.format, bytes = bytes_per_pixel(f);
 	const Color low = unpack(f, 0);		// 255 where a channel is missing
@@ -296,6 +298,13 @@ static Difference compare(const Image &im, const std::vector<uint8_t> &want, int
 			uint32_t v = load_pixel(im.map + at, f);
 			uint32_t w = load_pixel(want.data() + at, f);
 			Color a = unpack(f, v), b = unpack(f, w);
+			if (straight) {
+				for (int *k : {&a.r, &a.g, &a.b})
+					*k = (*k * a.a + 127) / 255;
+				// colours above alpha cannot be stored that way
+				for (int *k : {&b.r, &b.g, &b.b})
+					*k = std::min(*k, b.a);
+			}
 			int c = std::max({abs(a.r - b.r), abs(a.g - b.g), abs(a.b - b.b)});
 			int alpha = abs(a.a - b.a);
 			d.color = std::max(d.color, c);
@@ -331,7 +340,9 @@ static Difference run(etnablit *eb, etnablit_frame f, const std::vector<Image *>
 	for (Image *im : images)
 		if (im)
 			allocator.cpu_end(im->handle);
-	return compare(target, want, color_tolerance, alpha_tolerance);
+	// the engine's division is up to 3 off
+	return compare(target, want, color_tolerance + (f.straight_alpha ? 3 : 0),
+		       alpha_tolerance, f.straight_alpha);
 }
 
 static Difference one_layer(etnablit *eb, uint32_t target_format, Image &source,
@@ -348,7 +359,7 @@ static Difference one_layer(etnablit *eb, uint32_t target_format, Image &source,
 	l.crop = {0, 0, (float)source.b.width, (float)source.b.height};
 	l.dst = {2, 1, 2 + w, 1 + h};
 	l.acquire_fence = -1;
-	etnablit_frame f = {&t, background, &l, 1};
+	etnablit_frame f = {&t, background, &l, 1, false};
 	return run(eb, f, {&source}, color_tolerance, alpha_tolerance);
 }
 
@@ -480,7 +491,7 @@ static Difference scaled(etnablit *eb, Image &source, etnablit_layer l, int w, i
 	l.dst = {0, 0, w, h};
 	l.alpha = 255;
 	l.acquire_fence = -1;
-	etnablit_frame f = {&t, 0, &l, 1};
+	etnablit_frame f = {&t, 0, &l, 1, false};
 	return run(eb, f, {&source}, color_tolerance, color_tolerance);
 }
 
@@ -510,7 +521,7 @@ static void yuv_formats()
 	l.crop = {0, 0, 67, 41};
 	l.dst = {0, 0, 67, 41};
 	l.alpha = 255;
-	etnablit_frame f = {&target.b, 0, &l, 1};
+	etnablit_frame f = {&target.b, 0, &l, 1, false};
 	std::vector<uint8_t> want(target.size);
 	allocator.cpu_begin(source.handle, false);
 	Planes planes = source.planes();
@@ -582,7 +593,7 @@ static void filtered_blending()
 						l.alpha = alpha;
 						l.transform = transform;
 						l.acquire_fence = -1;
-						etnablit_frame f = {&t, background, &l, 1};
+						etnablit_frame f = {&t, background, &l, 1, false};
 						Difference d = run(eb, f, {&source}, 12, 12);
 						CHECK_SAME(d, "%s blend %d alpha %d transform %u "
 							   "over %08x", name(format), blend, alpha,
@@ -619,7 +630,7 @@ static void yuv_neighbours(double seconds)
 		}
 		etnablit_buffer t;
 		lay_out(t, w, h, DRM_FORMAT_ARGB8888);
-		etnablit_frame f = {&t, 0, l, 3};
+		etnablit_frame f = {&t, 0, l, 3, false};
 		Difference d = run(eb, f, list, 2, 0);
 		CHECK_SAME(d, "frame %d", n);
 	}
@@ -681,7 +692,7 @@ struct Screen {
 		add({0, 0, 1024, 25}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 255);
 		add({0, 552, 1024, 600}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 255);
 		add({212, 150, 812, 450}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 200);
-		frame = {&target, 0, layers.data(), (uint32_t)layers.size()};
+		frame = {&target, 0, layers.data(), (uint32_t)layers.size(), false};
 	}
 	void add(etnablit_rect d, uint32_t format, etnablit_blend blend, uint8_t alpha)
 	{
@@ -747,6 +758,66 @@ static void video()
 	etnablit_close(eb);
 }
 
+// A player's controls over a hole for the video: they fade in, so all alphas occur
+static void hole()
+{
+	etnablit *eb = open_or_die();
+	Image bar(1000, 80, DRM_FORMAT_ARGB8888);
+	etnablit_buffer t;
+	etnablit_layer l[3] = {};
+	etnablit_frame f = {&t, 0xff000000, l, 3, true};
+
+	lay_out(t, 1024, 600, DRM_FORMAT_ARGB8888);
+	allocator.cpu_begin(bar.handle, true);
+	for (int y = 0; y < 80; y++)
+		for (int x = 0; x < 1000; x++) {
+			uint32_t a = x * 255 / 999, c = y * a / 79;
+			((uint32_t *)(bar.map + y * bar.b.pitch[0]))[x] =
+				a << 24 | c << 16 | (a - c) << 8 | a;
+		}
+	allocator.cpu_end(bar.handle);
+	for (etnablit_layer &k : l) {
+		k.alpha = 255;
+		k.acquire_fence = -1;
+	}
+	l[0].color = 0xff203040;		// the app
+	l[0].dst = {0, 0, 1024, 600};
+	l[1].dst = {0, 12, 1024, 588};		// the hole
+	l[2].buffer = &bar.b;
+	l[2].blend = ETNABLIT_BLEND_PREMULTIPLIED;
+	l[2].crop = {0, 0, 1000, 80};
+	l[2].dst = {12, 530, 1012, 610};	// half over the hole, half below it
+	for (int alpha : {255, 200, 128, 60, 1}) {
+		l[2].alpha = alpha;
+		Difference d = run(eb, f, {nullptr, nullptr, &bar}, 1, 1);
+		CHECK_SAME(d, "controls at %d", alpha);
+	}
+
+	Image target(1024, 600, DRM_FORMAT_ARGB8888);
+	f.target = &target.b;
+	l[2].alpha = 255;
+	for (bool straight : {false, true}) {
+		f.straight_alpha = straight;
+		const int n = 50;
+		double start = now();
+		for (int i = 0; i < n; i++)
+			CHECK(!etnablit_compose(eb, &f, nullptr), "compose");
+		printf("  controls over a hole, %s alpha: %.2f ms per frame\n",
+		       straight ? "straight" : "premultiplied", (now() - start) * 1000 / n);
+	}
+	allocator.cpu_begin(target.handle, false);
+	CHECK(*(uint32_t *)(target.map + 300 * target.b.pitch[0] + 2000) == 0,
+	      "the hole must be empty");
+	allocator.cpu_end(target.handle);
+
+	t.format = DRM_FORMAT_XRGB8888;
+	f.target = &t;
+	CHECK(!etnablit_can_compose(eb, &f, nullptr), "straight alpha without any alpha");
+	t.format = DRM_FORMAT_ARGB4444;
+	CHECK(!etnablit_can_compose(eb, &f, nullptr), "straight alpha with 4 bits");
+	etnablit_close(eb);
+}
+
 // Two contexts hand buffers to each other without waiting on the CPU
 static void fences()
 {
@@ -768,7 +839,7 @@ static void fences()
 			l[k].alpha = 255;
 			l[k].acquire_fence = first;
 		}
-		etnablit_frame f = {&last.b, 0, l, 2};
+		etnablit_frame f = {&last.b, 0, l, 2, false};
 		CHECK(!etnablit_compose(b, &f, &done) && done >= 0, "compose");
 		pending += fence_wait(done, 0) == -ETIME;
 		CHECK(!fence_wait(done, 3000), "wait");
@@ -819,6 +890,8 @@ int main(int argc, char **argv)
 	full_screen();
 	puts("video");
 	video();
+	puts("hole");
+	hole();
 	puts("fences");
 	fences();
 	puts("contexts_are_separate");

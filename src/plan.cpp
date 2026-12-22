@@ -95,8 +95,12 @@ public:
 	// Bit 0 is the background, bit i + 1 is layer i
 	enum Below { NOTHING, SOMETHING };
 	std::vector<etnablit_rect> visible(int bit, Below below) const;
+	std::vector<etnablit_rect> translucent(const etnablit_frame &frame) const;
 
 private:
+	// All cells for which wanted(cell) is true, merged into few rectangles
+	template <typename F> std::vector<etnablit_rect> select(F wanted) const;
+
 	std::vector<int32_t> x_, y_;
 	std::vector<uint64_t> cells_;
 };
@@ -158,12 +162,32 @@ Grid::Grid(const etnablit_frame &frame)
 
 std::vector<etnablit_rect> Grid::visible(int bit, Below below) const
 {
-	const size_t columns = x_.size() - 1;
-	auto wanted = [&](size_t x, size_t y) {
-		uint64_t cell = cells_[y * columns + x];
+	return select([=](uint64_t cell) {
 		bool lowest = !(cell & ((1ull << bit) - 1));
 		return (cell >> bit & 1) && lowest == (below == NOTHING);
-	};
+	});
+}
+
+std::vector<etnablit_rect> Grid::translucent(const etnablit_frame &frame) const
+{
+	return select([&](uint64_t cell) {
+		// The result is as opaque as the lowest layer in the cell
+		const int lowest = std::countr_zero(cell);
+		const etnablit_layer *l = lowest ? &frame.layers[lowest - 1] : nullptr;
+		if (l && l->buffer)
+			return !is_opaque(*l) || find_format(l->buffer->format)->alpha;
+		if (l && !is_opaque(*l))
+			return true;
+		const uint32_t color = l ? l->color : frame.background;
+		// a hole with nothing in it has no colour to correct
+		return color >> 24 != 255 && !(color == 0 && std::has_single_bit(cell));
+	});
+}
+
+template <typename F> std::vector<etnablit_rect> Grid::select(F pick) const
+{
+	const size_t columns = x_.size() - 1;
+	auto wanted = [&](size_t x, size_t y) { return pick(cells_[y * columns + x]); };
 	std::vector<etnablit_rect> out;
 
 	for (size_t y = 0; y + 1 < y_.size(); y++) {
@@ -203,6 +227,11 @@ std::vector<Step> make_plan(const etnablit_frame &frame)
 			steps.push_back(std::move(s));
 	}
 	return steps;
+}
+
+std::vector<etnablit_rect> translucent_parts(const etnablit_frame &frame)
+{
+	return Grid(frame).translucent(frame);
 }
 
 } // namespace eb2d

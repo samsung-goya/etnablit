@@ -154,6 +154,14 @@ static void checker_finds_mistakes()
 		emit_layer(s, t, l, {0, {all}}, 9, 0);
 		s.end();
 	});
+	refused("same cache line", [&](Stream &s) {
+		etnablit_layer half = l;
+		half.crop = {32, 0, 64, 32};
+		half.dst = {0, 0, 32, 32};
+		s.begin();
+		emit_layer(s, t, half, {0, {half.dst}}, 7, 0);	// 7 is the target
+		s.end();
+	});
 	refused("source outside", [&](Stream &s) {
 		etnablit_buffer big = b;
 		big.height = 40;
@@ -253,7 +261,7 @@ static void costs()
 	l.dst = {0, 0, 1000, 600};
 	l.alpha = 255;
 	l.blend = ETNABLIT_BLEND_PREMULTIPLIED;
-	etnablit_frame f = {&target, 0xff000000, &l, 1};
+	etnablit_frame f = {&target, 0xff000000, &l, 1, false};
 	const uint64_t all = 1000 * 600;
 	auto expect = [&](const char *what, const etnablit_buffer &b, float w, float h,
 			  uint32_t transform, uint64_t want) {
@@ -362,6 +370,14 @@ static void random_frames(double seconds)
 				if (at != drawn.end())
 					at++;
 			}
+		// then the correction for straight alpha
+		if (r.frame.straight_alpha) {
+			const std::vector<etnablit_rect> want = translucent_parts(r.frame);
+			const size_t left = drawn.end() - at;
+			CHECK(left >= want.size() &&
+			      same({drawn.end() - std::min(left, want.size()), drawn.end()}, want),
+			      "frame %d: the correction is missing", n);
+		}
 		split += jobs.size() > 1;
 	}
 	printf("  %d frames, at most %zu bytes per job, %d in several jobs\n", n, largest, split);
@@ -385,7 +401,7 @@ static void random_frames(double seconds)
 		l.crop = {0, 0, (float)(l.dst.right - l.dst.left),
 			  (float)(l.dst.bottom - l.dst.top)};
 	}
-	etnablit_frame f = {&target, 0, bars.data(), ETNABLIT_MAX_LAYERS};
+	etnablit_frame f = {&target, 0, bars.data(), ETNABLIT_MAX_LAYERS, false};
 	std::vector<Stream> jobs = emit_frame(f, make_plan(f), {0, handles.data(), 0});
 	for (const Stream &s : jobs) {
 		std::string e = check_stream(s, memory);

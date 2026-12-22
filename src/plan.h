@@ -31,4 +31,7 @@ struct Step {
 // Every layer must have passed check_layer().
 std::vector<Step> make_plan(const etnablit_frame &frame);
 
+// The parts of the target that can end up translucent and coloured
+std::vector<etnablit_rect> translucent_parts(const etnablit_frame &frame);
+
 } // namespace eb2d

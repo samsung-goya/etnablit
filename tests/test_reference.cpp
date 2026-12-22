@@ -50,7 +50,7 @@ static void one_layer(etnablit_layer l, int w, int h, uint32_t *out, uint32_t ba
 	l.dst = {0, 0, w, h};
 	if (!l.crop.right)
 		l.crop = {0, 0, 4, 2};
-	etnablit_frame f = {&t, background, &l, 1};
+	etnablit_frame f = {&t, background, &l, 1, false};
 	Planes src = {{(uint8_t *)source}}, dst = {{(uint8_t *)out}};
 	ref_render(f, &src, dst);
 }
@@ -93,7 +93,7 @@ static uint32_t solid(uint32_t color, etnablit_blend blend, int alpha, uint32_t 
 	l.blend = blend;
 	l.alpha = alpha;
 	l.dst = {0, 0, 1, 1};
-	etnablit_frame f = {&t, below, &l, 1};
+	etnablit_frame f = {&t, below, &l, 1, false};
 	Planes src = {}, dst = {{(uint8_t *)&out}};
 	ref_render(f, &src, dst);
 	return out;
@@ -174,7 +174,7 @@ static void yuv()
 			l.dst = {0, 0, 1, 1};
 			l.alpha = 255;
 			l.yuv = c.matrix;
-			etnablit_frame f = {&t, 0, &l, 1};
+			etnablit_frame f = {&t, 0, &l, 1, false};
 			Planes src = {{data, p1, p2}}, dst = {{out}};
 			ref_render(f, &src, dst);
 			CHECK(abs(out[2] - c.r) < 3 && abs(out[1] - c.g) < 3 &&
@@ -195,7 +195,7 @@ static void scaling()
 	l.alpha = 255;
 	l.crop = {0, 0, 4, 1};
 	Planes src = {{(uint8_t *)source}}, dst = {{(uint8_t *)out}};
-	etnablit_frame f = {&t, 0, &l, 1};
+	etnablit_frame f = {&t, 0, &l, 1, false};
 
 	// twice as wide: samples a quarter pixel either side of each centre
 	const uint32_t up[8] = {0, 25, 75, 125, 175, 175, 125, 100};

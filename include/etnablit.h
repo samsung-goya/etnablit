@@ -89,6 +89,12 @@ struct etnablit_frame {
 					 * if the target has no alpha. */
 	const struct etnablit_layer *layers;	/* bottom to top */
 	uint32_t num_layers;
+	/*
+	 * Normally the target's colours end up multiplied by its alpha. Set this for a
+	 * display that multiplies them itself (KMS blend mode "Coverage"). The target
+	 * must then have 8 bits of alpha. Costs one more pass over translucent areas.
+	 */
+	bool straight_alpha;
 };
 
 /* Why a layer cannot be composed. */

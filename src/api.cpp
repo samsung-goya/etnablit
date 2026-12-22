@@ -135,6 +135,11 @@ bool etnablit_can_compose(struct etnablit *, const struct etnablit_frame *f,
 {
 	bool ok = f->num_layers <= ETNABLIT_MAX_LAYERS && check_target(*f->target);
 
+	if (ok && f->straight_alpha) {
+		const Format *t = find_format(f->target->format);
+		ok = t->alpha && t->bytes == 4;
+	}
+
 	for (uint32_t i = 0; i < f->num_layers; i++) {
 		etnablit_verdict v = check_layer(f->layers[i]);
 		if (verdicts)
@@ -223,5 +228,5 @@ int etnablit_copy(struct etnablit *eb, const struct etnablit_buffer *t, int32_t 
 	    (uint32_t)l.dst.right > t->width || (uint32_t)l.dst.bottom > t->height)
 		return -EINVAL;
 
-	return draw(eb, {t, 0, &l, 1}, {{0, {l.dst}}}, -1, out_fence_fd);
+	return draw(eb, {t, 0, &l, 1, false}, {{0, {l.dst}}}, -1, out_fence_fd);
 }

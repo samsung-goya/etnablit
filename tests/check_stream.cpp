@@ -130,10 +130,17 @@ struct Access {
 		return offset != o.offset || stride != o.stride ||
 		       (left < o.right && o.left < right && top < o.bottom && o.top < bottom);
 	}
-	// The engine reads garbage from a cache line that the same command writes to
+	bool same_pixels(const Access &o) const
+	{
+		return handle == o.handle && offset == o.offset && stride == o.stride &&
+		       left == o.left && right == o.right && top == o.top && bottom == o.bottom;
+	}
+	// The engine reads garbage from a cache line that the same command writes to,
+	// unless every pixel is written back to where it came from
 	bool shares_line(const Access &o) const
 	{
 		return command == o.command && handle == o.handle && write != o.write &&
+		       !same_pixels(o) &&
 		       start() / 64 <= (o.end() - 1) / 64 && o.start() / 64 <= (end() - 1) / 64;
 	}
 };
@@ -275,7 +282,7 @@ std::string Checker::access(uint32_t address, uint32_t stride, uint32_t bytes, c
 	for (const Access &u : unflushed_) {
 		if (a.shares_line(u))
 			return "reads and writes the same cache line";
-		if (a.conflicts(u))
+		if (a.conflicts(u) && !(a.command == u.command && a.same_pixels(u)))
 			return write ? "draws over something that was not flushed"
 				     : "reads something that was not flushed";
 	}

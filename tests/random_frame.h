@@ -82,6 +82,10 @@ struct RandomFrame {
 		// black ones get special treatment
 		frame.background = pick(0, 2) ? (uint32_t)rand() * 2654435761u
 				   : pick(0, 1) ? 0 : 0xff000000;
+		const uint32_t t = target.format;
+		frame.straight_alpha = pick(0, 1) &&
+				       (t == DRM_FORMAT_ARGB8888 || t == DRM_FORMAT_ABGR8888 ||
+					t == DRM_FORMAT_RGBA8888 || t == DRM_FORMAT_BGRA8888);
 
 		int n = pick(0, o.max_layers);
 		buffers.resize(n);
