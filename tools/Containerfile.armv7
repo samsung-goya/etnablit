@@ -1,0 +1,3 @@
+# Build environment for the tablet: podman build --platform linux/arm/v7 -t etnablit-armv7 -f tools/Containerfile.armv7 tools
+FROM docker.io/library/alpine:3.21
+RUN apk add --no-cache g++ meson linux-headers pkgconf mesa-dev

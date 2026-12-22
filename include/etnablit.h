@@ -1,0 +1,117 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * etnablit: 2D composition on Vivante GPUs through the etnaviv kernel driver.
+ *
+ * Functions return 0 or a negative errno value. File descriptors stay owned by
+ * the caller. Use one context from one thread at a time.
+ */
+#ifndef ETNABLIT_H
+#define ETNABLIT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct etnablit;
+
+struct etnablit_caps {
+	uint32_t model, revision;	/* e.g. 0x1000, 0x5037 */
+	uint32_t features[6];		/* chipFeatures, then chipMinorFeatures0 to 4 */
+	uint32_t max_size;		/* largest buffer width and height, in pixels */
+	uint32_t pitch_align;		/* bytes */
+};
+
+/* A dma-buf image. Unused planes are ignored. */
+struct etnablit_buffer {
+	uint32_t width, height;
+	uint32_t format;		/* DRM_FORMAT_* */
+	uint64_t modifier;		/* DRM_FORMAT_MOD_* */
+	int fd[3];
+	uint32_t offset[3];
+	uint32_t pitch[3];
+};
+
+/* The right and bottom edges are not included. */
+struct etnablit_rect {
+	int32_t left, top, right, bottom;
+};
+
+enum etnablit_blend {
+	ETNABLIT_BLEND_NONE,		/* replace; the pixels' own alpha is ignored
+					 * when the layer's alpha is below 255 */
+	ETNABLIT_BLEND_PREMULTIPLIED,
+	ETNABLIT_BLEND_COVERAGE,	/* colour not yet multiplied by alpha */
+};
+
+/* Flips are applied before the clockwise rotation, as on Android. */
+enum etnablit_transform {
+	ETNABLIT_FLIP_X = 1,
+	ETNABLIT_FLIP_Y = 2,
+	ETNABLIT_ROT_90 = 4,
+	ETNABLIT_ROT_180 = 3,
+	ETNABLIT_ROT_270 = 7,
+};
+
+/* Ignored for RGB buffers. */
+enum etnablit_yuv {
+	ETNABLIT_BT601_LIMITED,
+	ETNABLIT_BT709_LIMITED,
+	ETNABLIT_YUV_OTHER,		/* anything else, e.g. full range */
+};
+
+struct etnablit_layer {
+	const struct etnablit_buffer *buffer;	/* NULL for a solid colour */
+	uint32_t color;			/* 0xAARRGGBB, blended like a pixel */
+	struct {
+		float left, top, right, bottom;
+	} crop;				/* part of the buffer to show, in pixels */
+	struct etnablit_rect dst;	/* may reach outside the target */
+	uint32_t transform;		/* ETNABLIT_FLIP_X etc. */
+	enum etnablit_blend blend;
+	enum etnablit_yuv yuv;
+	uint8_t alpha;			/* for the whole layer; 255 is opaque */
+	int acquire_fence;		/* sync file, or -1 */
+};
+
+#define ETNABLIT_MAX_LAYERS 32
+
+struct etnablit_frame {
+	const struct etnablit_buffer *target;
+	uint32_t background;		/* 0xAARRGGBB, shown where no layer is */
+	const struct etnablit_layer *layers;	/* bottom to top */
+	uint32_t num_layers;
+};
+
+/* Why a layer cannot be composed. */
+enum etnablit_verdict {
+	ETNABLIT_OK,
+	ETNABLIT_BAD_FORMAT,
+	ETNABLIT_BAD_MODIFIER,
+	ETNABLIT_BAD_PITCH,		/* pitch or offset */
+	ETNABLIT_BAD_SCALE,
+	ETNABLIT_BAD_BLEND,
+	ETNABLIT_BAD_TRANSFORM,
+	ETNABLIT_BAD_COLOR,		/* YUV matrix or range */
+	ETNABLIT_BAD_BOUNDS,		/* size, crop or destination */
+};
+
+/* render_node: e.g. "/dev/dri/renderD128", or NULL to find the GPU. */
+int etnablit_open(const char *render_node, struct etnablit **out);
+void etnablit_close(struct etnablit *eb);
+const struct etnablit_caps *etnablit_get_caps(const struct etnablit *eb);
+
+/*
+ * Fill a rectangle with a colour given as 0xAARRGGBB, replacing what is there.
+ * rect: NULL for the whole buffer.
+ * out_fence_fd: receives a sync file to wait on, or NULL to wait here.
+ */
+int etnablit_fill(struct etnablit *eb, const struct etnablit_buffer *target,
+		  const struct etnablit_rect *rect, uint32_t argb, int *out_fence_fd);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
