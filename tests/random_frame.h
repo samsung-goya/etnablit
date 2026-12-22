@@ -39,6 +39,8 @@ inline size_t lay_out(etnablit_buffer &b, uint32_t w, uint32_t h, uint32_t forma
 	b.format = format;
 	b.fd[0] = b.fd[1] = b.fd[2] = -1;
 	b.pitch[0] = up(w * (nv || planar ? 1 : packed || !wide ? 2 : 4)) + extra * 16;
+	if (nv || planar)
+		b.pitch[0] = std::max(b.pitch[0], 32u);
 	size_t size = b.pitch[0] * h;
 	for (int i = 1; i <= (nv ? 1 : planar ? 2 : 0); i++) {
 		b.pitch[i] = b.pitch[0] / (nv ? 1 : 2);
@@ -77,7 +79,9 @@ struct RandomFrame {
 		int w = pick(1, max_w), h = pick(1, max_h);
 		target_size = lay_out(target, w, h, kRgbFormats[pick(0, 13)], pick(0, 2));
 		frame = {};
-		frame.background = (uint32_t)rand() * 2654435761u;
+		// black ones get special treatment
+		frame.background = pick(0, 2) ? (uint32_t)rand() * 2654435761u
+				   : pick(0, 1) ? 0 : 0xff000000;
 
 		int n = pick(0, o.max_layers);
 		buffers.resize(n);

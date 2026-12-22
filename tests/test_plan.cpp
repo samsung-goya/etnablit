@@ -18,17 +18,24 @@ static bool inside(const etnablit_rect &r, int x, int y)
 }
 
 // Every step must cover exactly the pixels where its layer can be seen
+// and say correctly where there is nothing below
 static void check_coverage(const etnablit_frame &f, const std::vector<Step> &plan)
 {
+	const bool see_through = f.background == 0 ||
+				 (f.background == 0xff000000 &&
+				  unpack(f.target->format, 0).a == 255);
 	int w = f.target->width, h = f.target->height, n = f.num_layers;
 	std::vector<std::vector<uint8_t>> drawn(n + 1, std::vector<uint8_t>(w * h));
+	std::vector<uint8_t> any(w * h);	// something was drawn
 	int previous = -2;
 
 	for (const Step &s : plan) {
 		CHECK(s.layer > previous && s.layer < n, "layer %d after %d", s.layer, previous);
 		CHECK(!s.rects.empty(), "empty step for layer %d", s.layer);
 		previous = s.layer;
-		for (const etnablit_rect &r : s.rects) {
+		CHECK(s.bare <= s.rects.size(), "bare");
+		for (size_t i = 0; i < s.rects.size(); i++) {
+			const etnablit_rect &r = s.rects[i];
 			bool ok = r.left >= 0 && r.top >= 0 && r.left < r.right &&
 				  r.top < r.bottom && r.right <= w && r.bottom <= h;
 			CHECK(ok, "layer %d rect %d,%d-%d,%d outside %dx%d", s.layer, r.left, r.top,
@@ -36,17 +43,24 @@ static void check_coverage(const etnablit_frame &f, const std::vector<Step> &pla
 			if (!ok)
 				return;
 			for (int y = r.top; y < r.bottom; y++)
-				for (int x = r.left; x < r.right; x++)
+				for (int x = r.left; x < r.right; x++) {
 					drawn[s.layer + 1][y * w + x]++;
+					CHECK(any[y * w + x] == (i >= s.bare),
+					      "layer %d at %d,%d is wrong about what is below",
+					      s.layer, x, y);
+					any[y * w + x] = 1;
+				}
 		}
 	}
 	for (int y = 0; y < h; y++)
 		for (int x = 0; x < w; x++) {
-			bool hidden = false;
+			bool hidden = false, layers = false;
 			for (int i = n - 1; i >= -1; i--) {
 				bool here = i < 0 || (inside(f.layers[i].dst, x, y) &&
 						      !is_invisible(f.layers[i]));
-				int want = here && !hidden;
+				// a see-through background is left out behind layers
+				int want = here && !hidden && !(i < 0 && layers && see_through);
+				layers |= here;
 				int got = drawn[i + 1][y * w + x];
 				CHECK(got == want, "layer %d at %d,%d drawn %d times, expected %d",
 				      i, x, y, got, want);
@@ -79,7 +93,8 @@ static void random_frames(double seconds)
 				planes[i].p[p] = data[i].data() + r.buffers[i].offset[p];
 		}
 
-		std::vector<uint8_t> whole(r.target_size), planned(r.target_size);
+		// starts as garbage, which must not show
+		std::vector<uint8_t> whole(r.target_size, 0x5a), planned(r.target_size, 0x5a);
 		Planes a = {{whole.data()}}, b = {{planned.data()}};
 		ref_render(r.frame, planes.data(), a);
 
@@ -87,7 +102,13 @@ static void random_frames(double seconds)
 		check_coverage(r.frame, plan);
 		for (const Step &s : plan) {
 			most = std::max(most, s.rects.size());
-			for (const etnablit_rect &rect : s.rects) {
+			for (size_t i = 0; i < s.rects.size(); i++) {
+				const etnablit_rect &rect = s.rects[i];
+				// drawing on nothing is the same as drawing on zeros
+				etnablit_frame nothing = r.frame;
+				nothing.background = 0;
+				if (i < s.bare)
+					ref_background(nothing, b, rect);
 				if (s.layer < 0)
 					ref_background(r.frame, b, rect);
 				else
@@ -146,6 +167,19 @@ static void known_plans()
 	p = make_plan(f);
 	CHECK(p.size() == 1 && p[0].layer == -1 && p[0].rects.size() == 1, "empty frame");
 
+	// nothing is painted behind a translucent layer on black
+	l[0] = opaque({0, 0, 1024, 300});
+	l[0].alpha = 100;
+	f.layers = l.data();
+	f.num_layers = 1;
+	p = make_plan(f);
+	CHECK(p.size() == 2 && p[0].rects.size() == 1 && p[0].rects[0].top == 300 && p[1].bare == 1,
+	      "black background");
+	f.background = 0xff000001;
+	p = make_plan(f);
+	CHECK(p.size() == 2 && p[0].rects[0].top == 0 && p[1].bare == 0, "other background");
+	f.background = 0;
+
 	// outside the target
 	l[0] = opaque({2000, 0, 2100, 50});
 	f.layers = l.data();
@@ -180,6 +214,11 @@ static void limits()
 	expect("chroma pitch", ETNABLIT_BAD_PITCH, [&](auto &) { b.pitch[1] = 0; });
 	expect("chroma pitch not from luma", ETNABLIT_BAD_PITCH,
 	       [&](auto &) { b.pitch[1] += 16; });
+	expect("tiny planar pitch", ETNABLIT_BAD_PITCH, [&](auto &l) {
+		b.width = b.pitch[0] = b.pitch[1] = 16;
+		l.crop.right = 16;
+		l.dst.right = 16;
+	});
 	expect("offset", ETNABLIT_BAD_PITCH, [&](auto &) { b.offset[0] = 4; });
 	expect("4x smaller", ETNABLIT_OK, [](auto &l) { l.dst = {0, 0, 16, 16}; });
 	expect("over 4x smaller", ETNABLIT_BAD_SCALE, [](auto &l) { l.dst = {0, 0, 15, 64}; });

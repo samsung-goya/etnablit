@@ -421,8 +421,14 @@ static void layer_blending()
 static void random_layers(double seconds, bool filtered)
 {
 	etnablit *eb = open_or_die();
+	const unsigned first = rand();
 	int n = 0, color = 0, alpha = 0;
 	for (double end = now() + seconds; now() < end; n++) {
+		// so that one frame can be repeated; scrambled, because the frames of
+		// neighbouring seeds are too much alike
+		unsigned seed = (first + n) * 2654435761u;
+		seed ^= seed >> 15;
+		srand(seed);
 		FrameOptions o;
 		o.scaling = o.yuv = filtered;
 		o.max_layers = n % 10 ? 6 : ETNABLIT_MAX_LAYERS;
@@ -453,7 +459,7 @@ static void random_layers(double seconds, bool filtered)
 		// Rounding and YUV conversion add up to 4 more.
 		int filter = filtered ? 16 : 0;
 		Difference d = run(eb, r.frame, list, inexact + filter, 2 * blended + filter);
-		CHECK_SAME(d, "frame %d: %zu layers on %s %ux%u", n, r.layers.size(),
+		CHECK_SAME(d, "frame seed %u: %zu layers on %s %ux%u", seed, r.layers.size(),
 			   name(r.target.format), r.target.width, r.target.height);
 		if (deep) {
 			color = std::max(color, d.color);
@@ -551,6 +557,73 @@ static void scaling()
 	l.crop = {0, 0, 9, 301};
 	d = scaled(eb, tall, l, 11, 2000, 16);
 	CHECK_SAME(d, "tall");
+	etnablit_close(eb);
+}
+
+// The filter blends into the target by itself, or draws where nothing is below
+static void filtered_blending()
+{
+	etnablit *eb = open_or_die();
+	int worst = 0;
+	for (uint32_t background : {0xc0ff8010u, 0u})
+		for (uint32_t format : {DRM_FORMAT_ABGR8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_NV12})
+			for (int blend = 0; blend < 3; blend++)
+				for (int alpha : {255, 128, 60})
+					for (uint32_t transform : {0u, 5u}) {
+						Image source(64, 40, format);
+						source.randomize();
+						etnablit_buffer t;
+						lay_out(t, 90, 80, DRM_FORMAT_ARGB8888);
+						etnablit_layer l = {};
+						l.buffer = &source.b;
+						l.crop = {1.5, 0, 64, 39.25};
+						l.dst = {4, 3, 81, 73};
+						l.blend = (etnablit_blend)blend;
+						l.alpha = alpha;
+						l.transform = transform;
+						l.acquire_fence = -1;
+						etnablit_frame f = {&t, background, &l, 1};
+						Difference d = run(eb, f, {&source}, 12, 12);
+						CHECK_SAME(d, "%s blend %d alpha %d transform %u "
+							   "over %08x", name(format), blend, alpha,
+							   transform, background);
+						worst = std::max(worst, d.color);
+					}
+	printf("  largest error: %d\n", worst);
+	etnablit_close(eb);
+}
+
+// Small YUV pieces next to each other, to catch chroma left over from another piece
+static void yuv_neighbours(double seconds)
+{
+	etnablit *eb = open_or_die();
+	int n = 0;
+	for (double end = now() + seconds; now() < end; n++) {
+		const int w = 40, h = pick(4, 20);
+		etnablit_layer l[3] = {};
+		std::unique_ptr<Image> images[3];
+		std::vector<Image *> list;
+		for (int k = 0; k < 3; k++) {
+			int x = pick(0, w - 2), y = pick(0, h - 2);
+			int cx = pick(0, 6), cy = pick(0, 6);
+			l[k].dst = {x, y, pick(x + 1, w), pick(y + 1, h)};
+			int cw = l[k].dst.right - x, ch = l[k].dst.bottom - y;
+			images[k] = std::make_unique<Image>(cx + cw + 2, cy + ch + 2,
+							    kYuvFormats[pick(0, 5)]);
+			images[k]->randomize();
+			l[k].buffer = &images[k]->b;
+			l[k].crop = {(float)cx, (float)cy, (float)(cx + cw), (float)(cy + ch)};
+			l[k].alpha = 255;
+			l[k].acquire_fence = -1;
+			list.push_back(images[k].get());
+		}
+		etnablit_buffer t;
+		lay_out(t, w, h, DRM_FORMAT_ARGB8888);
+		etnablit_frame f = {&t, 0, l, 3};
+		Difference d = run(eb, f, list, 2, 0);
+		CHECK_SAME(d, "frame %d", n);
+	}
+	printf("  %d frames\n", n);
 	etnablit_close(eb);
 }
 
@@ -732,6 +805,10 @@ int main(int argc, char **argv)
 	yuv_formats();
 	puts("scaling");
 	scaling();
+	puts("filtered_blending");
+	filtered_blending();
+	puts("yuv_neighbours");
+	yuv_neighbours(seconds);
 	puts("random_layers");
 	random_layers(seconds, false);
 	puts("random_filtered_layers");

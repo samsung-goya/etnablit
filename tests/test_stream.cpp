@@ -6,6 +6,7 @@
 #include "format.h"
 #include "plan.h"
 #include "random_frame.h"
+#include "scale.h"
 
 using namespace eb2d;
 
@@ -127,7 +128,7 @@ static void checker_finds_mistakes()
 	l.alpha = 255;
 	auto blit = [&](Stream &s, uint32_t angle) {
 		s.begin();
-		emit_layer(s, t, l, 9, &all, 1);
+		emit_layer(s, t, l, {0, {all}}, 9, 0);
 		s.flush();
 		s.state(VIVS_DE_ROT_ANGLE, angle);
 		s.draw_begin(1);
@@ -139,7 +140,7 @@ static void checker_finds_mistakes()
 	refused("reads 64x32 at", [&](Stream &s) { blit(s, DE_ROT_MODE_ROT270); });
 	refused("same source", [&](Stream &s) {
 		s.begin();
-		emit_layer(s, t, l, 9, &all, 1);
+		emit_layer(s, t, l, {0, {all}}, 9, 0);
 		s.flush();
 		s.draw_begin(2);
 		s.draw_rect(0, 0, 8, 8);
@@ -150,7 +151,7 @@ static void checker_finds_mistakes()
 	refused("was not flushed", [&](Stream &s) {
 		s.begin();
 		emit_fill(s, t, &all, 1, 0);
-		emit_layer(s, t, l, 9, &all, 1);
+		emit_layer(s, t, l, {0, {all}}, 9, 0);
 		s.end();
 	});
 	refused("source outside", [&](Stream &s) {
@@ -167,13 +168,13 @@ static void checker_finds_mistakes()
 	const size_t output_size = lay_out(output, 40, 32, DRM_FORMAT_ARGB8888);
 	l.buffer = &video;
 	l.dst = {0, 0, 40, 32};
-	const std::vector<etnablit_rect> whole = {l.dst};
 	auto filter = [&](const char *why, auto change) {
 		const std::map<uint32_t, size_t> m = {{7, video_size}, {8, output_size},
 						     {9, output_size}};
 		Stream s;
 		s.begin();
-		emit_scaling(s, plan_scaling(l, whole), l, 7, 8);
+		emit_layer(s, {&output, 8}, l, {0, {l.dst}}, 7, 0);
+		s.flush();
 		change(s);
 		s.state(VIVS_DE_VR_CONFIG, 0);
 		s.end();
@@ -183,6 +184,11 @@ static void checker_finds_mistakes()
 	};
 	filter("", [](Stream &) {});
 	filter("not flushed", [](Stream &s) { s.state(VIVS_DE_VR_CONFIG, 0); });
+	filter("chroma cache", [](Stream &s) {
+		s.state(VIVS_DE_VR_TARGET_WINDOW_HIGH, 40 | 16 << 16);
+		s.state(VIVS_DE_VR_CONFIG, 0);
+		s.states(VIVS_DE_VR_TARGET_WINDOW_LOW, {16 << 16, 40 | 32 << 16});
+	});
 	filter("not flushed", [](Stream &s) {
 		s.state(VIVS_DE_VR_CONFIG, 0);
 		s.address(VIVS_DE_SRC_ADDRESS, 8, 0, false);
@@ -214,6 +220,57 @@ static void checker_finds_mistakes()
 		good(s);
 		s.words.push_back(0);
 	});
+}
+
+// Counts pixels written, which is what a frame costs
+static uint64_t pixels(const etnablit_frame &f, const std::map<uint32_t, size_t> &memory)
+{
+	const uint32_t handles[] = {1, 1, 1, 1};
+	const std::vector<Step> steps = make_plan(f);
+	uint64_t n = 0;
+
+	for (const Stream &s : emit_frame(f, steps, {0, handles, 2})) {
+		std::vector<etnablit_rect> drawn;
+		std::string e = check_stream(s, memory, &drawn);
+		CHECK(e.empty(), "%s", e.c_str());
+		for (const etnablit_rect &r : drawn)
+			n += (uint64_t)(r.right - r.left) * (r.bottom - r.top);
+	}
+	return n;
+}
+
+// The fast paths must stay fast
+static void costs()
+{
+	etnablit_buffer target, video, image;
+	std::map<uint32_t, size_t> memory;
+	memory[0] = lay_out(target, 1000, 600, DRM_FORMAT_XRGB8888);
+	memory[1] = std::max(lay_out(video, 1200, 700, DRM_FORMAT_NV12),
+			     lay_out(image, 1200, 700, DRM_FORMAT_ARGB8888));
+	memory[2] = 16 << 20;
+
+	etnablit_layer l = {};
+	l.dst = {0, 0, 1000, 600};
+	l.alpha = 255;
+	l.blend = ETNABLIT_BLEND_PREMULTIPLIED;
+	etnablit_frame f = {&target, 0xff000000, &l, 1};
+	const uint64_t all = 1000 * 600;
+	auto expect = [&](const char *what, const etnablit_buffer &b, float w, float h,
+			  uint32_t transform, uint64_t want) {
+		l.buffer = &b;
+		l.crop = {0, 0, w, h};
+		l.transform = transform;
+		uint64_t got = pixels(f, memory);
+		CHECK(got == want, "%s: %llu pixels, expected %llu", what,
+		      (unsigned long long)got, (unsigned long long)want);
+	};
+	expect("blend over black", image, 1000, 600, 0, all);
+	expect("unscaled video", video, 1000, 600, 0, all);
+	expect("video scaled one way", video, 1200, 600, 0, all);
+	expect("video scaled both ways", video, 1200, 700, 0, 1000 * 700 + all);
+	expect("flipped video", video, 1000, 600, ETNABLIT_FLIP_X, all + all);
+	f.background = 0xff0000ff;
+	expect("blend over blue", image, 1000, 600, 0, all + all);
 }
 
 static bool same(const std::vector<etnablit_rect> &a, const std::vector<etnablit_rect> &b)
@@ -286,11 +343,25 @@ static void random_frames(double seconds)
 		memory[1001] = scratch_size(r.frame, steps);
 		std::vector<Stream> jobs = emit_frame(r.frame, steps,
 						      {1000, handles.data(), 1001});
+		std::vector<etnablit_rect> drawn;
 		for (const Stream &s : jobs) {
-			std::string e = check_stream(s, memory);
+			std::vector<etnablit_rect> part;
+			std::string e = check_stream(s, memory, &part);
 			CHECK(e.empty(), "frame %d: %s", n, e.c_str());
+			drawn.insert(drawn.end(), part.begin(), part.end());
 			largest = std::max(largest, s.words.size() * 4);
 		}
+		// every planned rectangle in order, maybe with work in scratch in between
+		auto at = drawn.begin();
+		for (const Step &step : steps)
+			for (const etnablit_rect &want : step.rects) {
+				at = std::find_if(at, drawn.end(), [&](const etnablit_rect &d) {
+					return same({d}, {want});
+				});
+				CHECK(at != drawn.end(), "frame %d: a rectangle is missing", n);
+				if (at != drawn.end())
+					at++;
+			}
 		split += jobs.size() > 1;
 	}
 	printf("  %d frames, at most %zu bytes per job, %d in several jobs\n", n, largest, split);
@@ -348,6 +419,7 @@ int main(int argc, char **argv)
 	double seconds = test_setup(argc, argv);
 	checker_finds_mistakes();
 	kernels();
+	costs();
 	random_fills(seconds);
 	random_frames(seconds);
 	return test_result();

@@ -166,6 +166,7 @@ private:
 	unsigned command_ = 0;			// number of the current draw
 	bool dirty_ = false;			// drawn since the last flush
 	bool flushing_ = false;			// flushed, but not waited for
+	bool chroma_ = false;			// read by a pass since the last flush
 };
 
 std::string Checker::load_state(size_t at)
@@ -339,8 +340,8 @@ std::string Checker::filter(uint32_t start)
 	if (start > 1 || command != (vertical ? VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT
 					      : VIVS_DE_DEST_CONFIG_COMMAND_HOR_FILTER_BLT))
 		return "filter and target command do not match";
-	if (reg(VIVS_DE_ROT_ANGLE) || reg(VIVS_DE_CONFIG) || reg(VIVS_DE_ALPHA_CONTROL))
-		return "the filter cannot rotate, mirror or blend";
+	if (reg(VIVS_DE_ROT_ANGLE) || reg(VIVS_DE_CONFIG))
+		return "the filter cannot rotate or mirror";
 
 	const uint32_t i0 = reg(VIVS_DE_VR_SOURCE_IMAGE_LOW);
 	const uint32_t i1 = reg(VIVS_DE_VR_SOURCE_IMAGE_HIGH);
@@ -354,6 +355,8 @@ std::string Checker::filter(uint32_t start)
 	error = target(window);
 	if (!error.empty())
 		return error;
+	drawn.push_back({(int)window.left, (int)window.top, (int)window.right,
+			 (int)window.bottom});
 	if (image.empty())
 		return "empty source image";
 	if ((vertical ? step_x : step_y) != 1 << 16)
@@ -382,10 +385,16 @@ std::string Checker::filter(uint32_t start)
 	const uint32_t format = reg(VIVS_DE_SRC_CONFIG) >> 24 & 0x1f;
 	if (stride % 16)
 		return "bad source size";
+	const bool yuv = !format_bytes(format);
+	if (yuv && chroma_)
+		return "chroma cache was not flushed";
+	chroma_ |= yuv;
 	// the engine derives the chroma pitch from the first plane
 	if ((format == DE_FORMAT_NV12 && u != stride) ||
 	    (format == DE_FORMAT_YV12 && (u != stride / 2 || v != stride / 2)))
 		return "bad chroma pitch";
+	if ((format == DE_FORMAT_NV12 || format == DE_FORMAT_YV12) && stride < 32)
+		return "pitch too small for planar YUV";
 	switch (format) {
 	case DE_FORMAT_YUY2:
 	case DE_FORMAT_UYVY:
@@ -482,7 +491,7 @@ std::string Checker::run()
 				return "stall without its semaphore";	// waits forever
 			semaphore_.reset();
 			if (flushing_)
-				dirty_ = flushing_ = false, unflushed_.clear();
+				dirty_ = flushing_ = chroma_ = false, unflushed_.clear();
 			break;
 		default:
 			return text("unknown command %08x", w[at]);

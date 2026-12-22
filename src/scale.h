@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Works out how to scale a layer and convert it from YUV. No GPU access.
 //
-// The filter engine resamples one axis at a time and cannot rotate or clip, so a
-// layer goes through scratch memory: one or two filter passes make an RGB image of
-// the final size, which is then drawn like any unscaled layer.
+// The filter engine resamples one axis at a time. The last pass can blend into the
+// target, but the engine cannot mirror or rotate. So a turned layer is first finished
+// in scratch memory and then drawn like any unscaled layer.
 #pragma once
 
 #include <cstddef>
@@ -16,20 +16,27 @@ namespace eb2d {
 constexpr int kFilterRows = 17, kFilterTaps = 9;
 constexpr int kFilterOne = 1 << 14;	// a coefficient of 1.0
 
-// One filter pass over a whole output image. Positions are 16.16 fixed point; the
-// centre of the first pixel is at 0.5.
+// Positions are 16.16 fixed point; the centre of the first pixel is at 0.5
+struct Window {
+	etnablit_rect rect;	// output pixels
+	uint32_t x, y;		// where the first of them is sampled
+};
+
 struct Pass {
 	bool vertical;
-	etnablit_buffer from, to;	// "to", and "from" of a second pass, are scratch
-	etnablit_rect bounds;		// pixels of "from" to use; the edges repeat
-	uint32_t x, y;			// where the first output pixel is sampled
-	uint32_t step;			// along the filtered axis; the other one is 1.0
+	uint32_t step;		// along the filtered axis; the other one is 1.0
+	etnablit_buffer from;
+	etnablit_rect bounds;	// pixels of "from" to use; the edges repeat
+	etnablit_buffer to;	// in scratch; empty for a pass into the target
+	std::vector<Window> windows;
 };
 
 struct Scaling {
-	std::vector<Pass> passes;
-	etnablit_layer result;		// the same layer, unscaled; buffer is null and
-					// stands for the output of the last pass
+	std::vector<Pass> passes;	// from the layer's buffer, then from scratch
+	// True if the last pass draws into the target, with one window per rectangle.
+	// Otherwise it makes an image of the layer in scratch, to be drawn with this crop.
+	bool direct;
+	decltype(etnablit_layer::crop) crop;
 	size_t scratch;			// bytes needed
 };
 

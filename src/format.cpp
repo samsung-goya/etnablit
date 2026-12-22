@@ -76,7 +76,8 @@ etnablit_verdict check_buffer(const etnablit_buffer &b)
 		    b.pitch[i] < row_bytes(*f, b.width, i) || b.pitch[i] > kMaxPitch)
 			return ETNABLIT_BAD_PITCH;
 		// The engine ignores the chroma pitch and derives it from plane 0
-		if (i && b.pitch[i] != b.pitch[0] * f->chroma_bytes / 2)
+		if (i && (b.pitch[0] < kMinPlanarPitch ||
+			  b.pitch[i] != b.pitch[0] * f->chroma_bytes / 2))
 			return ETNABLIT_BAD_PITCH;
 	}
 	return ETNABLIT_OK;

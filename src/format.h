@@ -11,6 +11,7 @@ namespace eb2d {
 constexpr uint32_t kMaxSize = 8192;
 constexpr uint32_t kPitchAlign = 16;
 constexpr uint32_t kChromaAlign = 8;	// of the plane offset
+constexpr uint32_t kMinPlanarPitch = 32;	// with 16, narrow parts get wrong chroma
 constexpr uint32_t kMaxPitch = 0x3fff0;
 
 struct Format {

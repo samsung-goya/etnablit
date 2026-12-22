@@ -93,7 +93,8 @@ class Grid {
 public:
 	Grid(const etnablit_frame &frame);
 	// Bit 0 is the background, bit i + 1 is layer i
-	std::vector<etnablit_rect> visible(int bit) const;
+	enum Below { NOTHING, SOMETHING };
+	std::vector<etnablit_rect> visible(int bit, Below below) const;
 
 private:
 	std::vector<int32_t> x_, y_;
@@ -145,19 +146,32 @@ Grid::Grid(const etnablit_frame &frame)
 	// The background is opaque, so there always is a topmost opaque bit
 	for (uint64_t &cell : cells_)
 		cell &= ~0ull << (63 - std::countl_zero(cell & opaque));
+
+	// Blending over transparent black changes nothing, so it need not be drawn first.
+	// Without alpha in the target, any black will do.
+	const uint32_t seen = find_format(frame.target->format)->alpha ? ~0u : 0xffffff;
+	if (!(frame.background & seen))
+		for (uint64_t &cell : cells_)
+			if (cell != 1)
+				cell &= ~1ull;
 }
 
-std::vector<etnablit_rect> Grid::visible(int bit) const
+std::vector<etnablit_rect> Grid::visible(int bit, Below below) const
 {
 	const size_t columns = x_.size() - 1;
+	auto wanted = [&](size_t x, size_t y) {
+		uint64_t cell = cells_[y * columns + x];
+		bool lowest = !(cell & ((1ull << bit) - 1));
+		return (cell >> bit & 1) && lowest == (below == NOTHING);
+	};
 	std::vector<etnablit_rect> out;
 
 	for (size_t y = 0; y + 1 < y_.size(); y++) {
 		for (size_t x = 0; x < columns; x++) {
-			if (!(cells_[y * columns + x] >> bit & 1))
+			if (!wanted(x, y))
 				continue;
 			size_t start = x;
-			while (x < columns && cells_[y * columns + x] >> bit & 1)
+			while (x < columns && wanted(x, y))
 				x++;
 			etnablit_rect r = {x_[start], y_[y], x_[x], y_[y + 1]};
 
@@ -181,7 +195,10 @@ std::vector<Step> make_plan(const etnablit_frame &frame)
 	std::vector<Step> steps;
 
 	for (int i = -1; i < (int)frame.num_layers; i++) {
-		Step s = {i, grid.visible(i + 1)};
+		Step s = {i, grid.visible(i + 1, Grid::NOTHING)};
+		s.bare = s.rects.size();
+		std::vector<etnablit_rect> rest = grid.visible(i + 1, Grid::SOMETHING);
+		s.rects.insert(s.rects.end(), rest.begin(), rest.end());
 		if (!s.rects.empty())
 			steps.push_back(std::move(s));
 	}

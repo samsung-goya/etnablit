@@ -5,6 +5,7 @@
 #include <iterator>
 
 #include "format.h"
+#include "scale.h"
 
 namespace eb2d {
 
@@ -88,18 +89,24 @@ static uint32_t premultiplied_color(const etnablit_layer &l)
 static constexpr uint32_t kOver = VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE) |
 				  VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_INVERSED);
 
+// source only
+static constexpr uint32_t kReplace =
+	VIVS_DE_ALPHA_MODES_SRC_BLENDING_MODE(DE_BLENDMODE_ONE) |
+	VIVS_DE_ALPHA_MODES_DST_BLENDING_MODE(DE_BLENDMODE_ZERO);
+
 struct Blend {
 	uint32_t control, modes, global, multiply;
 };
 
-static Blend blend_state(bool has_alpha, const etnablit_layer &l)
+// bare: there is nothing below, and the target must not be read
+static Blend blend_state(bool has_alpha, const etnablit_layer &l, bool bare)
 {
 	Blend b = {};
 
 	if (is_opaque(l))
 		return b;
 	b.control = VIVS_DE_ALPHA_CONTROL_ENABLE_ON;
-	b.modes = kOver;
+	b.modes = bare ? kReplace : kOver;
 	if (l.blend == ETNABLIT_BLEND_NONE)
 		has_alpha = false;
 	if (l.blend == ETNABLIT_BLEND_COVERAGE && has_alpha)
@@ -110,6 +117,8 @@ static Blend blend_state(bool has_alpha, const etnablit_layer &l)
 		b.multiply |= VIVS_DE_COLOR_MULTIPLY_MODES_SRC_GLOBAL_PREMULTIPLY_ALPHA;
 		b.global = (uint32_t)l.alpha << 24;
 	}
+	if (bare && !b.multiply)
+		return {};	// a plain copy
 	return b;
 }
 
@@ -149,10 +158,10 @@ static void set_blit(Stream &s, const Target &t, const Blend &b, uint32_t rop,
 }
 
 static void emit_solid(Stream &s, const Target &t, const etnablit_layer &l,
-		       const etnablit_rect *rects, size_t count)
+		       const etnablit_rect *rects, size_t count, bool bare)
 {
-	if (is_opaque(l)) {
-		emit_fill(s, t, rects, count, l.color);
+	if (is_opaque(l) || bare) {
+		emit_fill(s, t, rects, count, is_opaque(l) ? l.color : premultiplied_color(l));
 		return;
 	}
 
@@ -165,21 +174,17 @@ static void emit_solid(Stream &s, const Target &t, const etnablit_layer &l,
 	draw(s, rects, count);
 }
 
-void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
-		const etnablit_rect *rects, size_t count)
+// Draws an unscaled image
+static void emit_blits(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
+		       const etnablit_rect *rects, size_t count, bool bare)
 {
-	if (!l.buffer) {
-		emit_solid(s, t, l, rects, count);
-		return;
-	}
-
 	const etnablit_buffer &b = *l.buffer;
 	const etnablit_rect &d = l.dst;
 	const int32_t left = l.crop.left, top = l.crop.top;
 	const int32_t bottom = l.crop.bottom;
 
 	set_source(s, b, handle);
-	set_blit(s, t, blend_state(find_format(b.format)->alpha, l), 0xcc, l.transform);
+	set_blit(s, t, blend_state(find_format(b.format)->alpha, l, bare), 0xcc, l.transform);
 
 	for (size_t i = 0; i < count; i++) {
 		const etnablit_rect &r = rects[i];
@@ -203,12 +208,26 @@ void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, uint32_t ha
 	}
 }
 
-static void emit_pass(Stream &s, const Pass &p, uint32_t from, uint32_t to, uint32_t color)
+// The colour conversion for a pass that reads this layer
+static uint32_t color_control(const etnablit_layer &l)
+{
+	uint32_t c = l.yuv == ETNABLIT_BT709_LIMITED ? VIVS_DE_PE_CONTROL_YUV_709
+						     : VIVS_DE_PE_CONTROL_YUV_601;
+	if (find_format(l.buffer->format)->swap_uv)
+		c |= VIVS_DE_PE_CONTROL_UV_SWIZZLE_VU;
+	return c;
+}
+
+static void emit_pass(Stream &s, const Target &t, const Pass &p, uint32_t from,
+		      uint32_t color, const Blend &blend, const Window *windows, size_t count)
 {
 	const Format *f = find_format(p.from.format);
 	int16_t kernel[kFilterRows][kFilterTaps];
 	uint32_t words[(kFilterRows * kFilterTaps + 1) / 2] = {};
 
+	// The pass may read what the last one wrote, blend over it, or reuse the scratch.
+	// This also empties the chroma cache, see below.
+	s.flush();
 	filter_kernel(p.step, kernel);
 	for (int i = 0; i < kFilterRows * kFilterTaps; i++)
 		words[i / 2] |= (uint32_t)(uint16_t)kernel[i / kFilterTaps][i % kFilterTaps]
@@ -223,8 +242,7 @@ static void emit_pass(Stream &s, const Pass &p, uint32_t from, uint32_t to, uint
 	s.address(VIVS_DE_VPLANE_ADDRESS, from, p.from.offset[v], false);
 	s.state(VIVS_DE_VPLANE_STRIDE, p.from.pitch[v]);
 
-	const Target t = {&p.to, to};
-	set_blit(s, t, {}, 0xcc, 0);
+	set_blit(s, t, blend, 0xcc, 0);
 	set_target(s, t, p.vertical ? VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT
 				    : VIVS_DE_DEST_CONFIG_COMMAND_HOR_FILTER_BLT);
 	s.state(VIVS_DE_PE_CONTROL, color);
@@ -235,30 +253,70 @@ static void emit_pass(Stream &s, const Pass &p, uint32_t from, uint32_t to, uint
 	s.states(VIVS_DE_VR_SOURCE_IMAGE_LOW,
 		 {(uint32_t)(p.bounds.left | p.bounds.top << 16),
 		  (uint32_t)(p.bounds.right | p.bounds.bottom << 16)});
-	s.states(VIVS_DE_VR_SOURCE_ORIGIN_LOW, {p.x, p.y});
-	s.states(VIVS_DE_VR_TARGET_WINDOW_LOW, {0, p.to.width | p.to.height << 16});
-	// this starts it
-	s.state(VIVS_DE_VR_CONFIG, p.vertical ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT
-					      : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+	for (size_t i = 0; i < count; i++) {
+		const etnablit_rect &r = windows[i].rect;
+		// The engine keeps chroma from the last rectangle, even of another buffer,
+		// and uses it again if the source positions are alike
+		if (i && f->yuv)
+			s.flush();
+		// source position, then target rectangle
+		s.states(VIVS_DE_VR_SOURCE_ORIGIN_LOW,
+			 {windows[i].x, windows[i].y, (uint32_t)(r.left | r.top << 16),
+			  (uint32_t)(r.right | r.bottom << 16)});
+		// this starts it
+		s.state(VIVS_DE_VR_CONFIG, p.vertical
+						   ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT
+						   : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+	}
 }
 
-void emit_scaling(Stream &s, const Scaling &scaling, const etnablit_layer &l,
-		  uint32_t handle, uint32_t scratch)
+void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const Step &step,
+		uint32_t handle, uint32_t scratch)
 {
-	// Only the first pass sees YUV; its output is RGB
-	uint32_t color = l.yuv == ETNABLIT_BT709_LIMITED ? VIVS_DE_PE_CONTROL_YUV_709
-							 : VIVS_DE_PE_CONTROL_YUV_601;
-	if (find_format(l.buffer->format)->swap_uv)
-		color |= VIVS_DE_PE_CONTROL_UV_SWIZZLE_VU;
+	const bool opaque = is_opaque(layer);
+	const bool alpha = layer.buffer && find_format(layer.buffer->format)->alpha;
+	etnablit_layer l = layer;
+	Scaling scaling = {};
+	uint32_t color = 0;
 
-	for (const Pass &p : scaling.passes) {
-		// Wait for the last pass, or for an earlier layer still using the scratch
-		s.flush();
-		emit_pass(s, p, handle, scratch, color);
-		handle = scratch;
-		color = 0;
+	if (needs_filter(l)) {
+		scaling = plan_scaling(l, step.rects);
+		color = color_control(l);
+		for (const Pass &p : scaling.passes) {
+			if (!p.to.width)
+				break;
+			emit_pass(s, {&p.to, scratch}, p, handle, color, {}, p.windows.data(),
+				  p.windows.size());
+			handle = scratch;
+			color = 0;	// scratch is RGB
+			l.buffer = &p.to;
+		}
+		if (!scaling.direct)
+			s.flush();	// blits read the scratch
+		l.crop = scaling.crop;
 	}
-	s.flush();
+
+	const size_t parts[] = {0, step.bare, step.rects.size()};
+	for (int i = 0; i < 2; i++) {
+		const size_t from = parts[i], count = parts[i + 1] - from;
+		const bool bare = i == 0;
+
+		if (!count)
+			continue;
+		// Blending reads the target, and does not wait for earlier draws by itself.
+		// The rest needs no flush: the plan never lets it cover anything drawn.
+		// Filter passes always flush.
+		if (!bare && !opaque && !scaling.direct)
+			s.flush();
+		if (!l.buffer)
+			emit_solid(s, t, l, &step.rects[from], count, bare);
+		else if (scaling.direct)
+			emit_pass(s, t, scaling.passes.back(), handle, color,
+				  blend_state(alpha, layer, bare),
+				  &scaling.passes.back().windows[from], count);
+		else
+			emit_blits(s, t, l, handle, &step.rects[from], count, bare);
+	}
 }
 
 size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps)
@@ -286,26 +344,12 @@ std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<St
 			jobs.back().begin();
 		}
 		Stream &s = jobs.back();
-		const etnablit_rect *rects = step.rects.data();
-		const size_t count = step.rects.size();
 
-		if (step.layer < 0) {
-			emit_fill(s, t, rects, count, frame.background);
-			continue;
-		}
-		const etnablit_layer &l = frame.layers[step.layer];
-		if (needs_filter(l)) {
-			Scaling scaling = plan_scaling(l, step.rects);
-			emit_scaling(s, scaling, l, handles.layers[step.layer], handles.scratch);
-			scaling.result.buffer = &scaling.passes.back().to;
-			emit_layer(s, t, scaling.result, handles.scratch, rects, count);
-			continue;
-		}
-		// Blending reads the target, and does not wait for earlier draws by itself.
-		// Opaque layers need no flush: the plan never lets them cover anything drawn.
-		if (!is_opaque(l))
-			s.flush();
-		emit_layer(s, t, l, handles.layers[step.layer], rects, count);
+		if (step.layer < 0)
+			emit_fill(s, t, step.rects.data(), step.rects.size(), frame.background);
+		else
+			emit_layer(s, t, frame.layers[step.layer], step,
+				   handles.layers[step.layer], handles.scratch);
 	}
 	jobs.back().end();
 	return jobs;

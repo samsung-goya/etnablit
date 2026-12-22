@@ -27,7 +27,7 @@ struct etnablit_caps {
 /*
  * A dma-buf image. All planes must be in the dma-buf fd[0]. Unused planes are
  * ignored. The chroma pitch must be the same as the luma pitch for NV12 and NV21,
- * and half of it for YUV420 and YVU420.
+ * and half of it for YUV420 and YVU420. The luma pitch of these must be at least 32.
  */
 struct etnablit_buffer {
 	uint32_t width, height;
@@ -84,7 +84,9 @@ struct etnablit_layer {
 
 struct etnablit_frame {
 	const struct etnablit_buffer *target;
-	uint32_t background;		/* 0xAARRGGBB, shown where no layer is */
+	uint32_t background;		/* 0xAARRGGBB, shown where no layer is. Behind
+					 * layers, 0 costs nothing. So does any black
+					 * if the target has no alpha. */
 	const struct etnablit_layer *layers;	/* bottom to top */
 	uint32_t num_layers;
 };

@@ -21,9 +21,13 @@ bool is_invisible(const etnablit_layer &l);
 struct Step {
 	int layer;	// index into frame.layers, or -1 for the background
 	std::vector<etnablit_rect> rects;	// in target pixels, never overlapping
+	// So many of the first rects have nothing but transparent black below them.
+	// Nothing was drawn there, so the target must not be read.
+	size_t bare = 0;
 };
 
-// The steps to draw in order, leaving out everything hidden by an opaque layer.
+// The steps to draw in order, leaving out everything hidden by an opaque layer and
+// a black background behind other layers.
 // Every layer must have passed check_layer().
 std::vector<Step> make_plan(const etnablit_frame &frame);
 

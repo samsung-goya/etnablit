@@ -45,7 +45,12 @@ void filter_kernel(uint32_t step, int16_t kernel[kFilterRows][kFilterTaps])
 	}
 }
 
-// One axis of the resampling
+static uint32_t fixed(double v)
+{
+	return std::lround(v * kOne);
+}
+
+// One axis of an image that still has to be resampled, or already is
 struct Axis {
 	double start, step;	// source position of output pixel i: start + (i + 0.5) * step
 	int32_t low, high;	// source pixels that may be used
@@ -53,14 +58,38 @@ struct Axis {
 
 	bool resampled() const { return step != 1 || start != std::floor(start); }
 	double position(int32_t i) const { return start + (i + 0.5) * step; }
-	// The source pixels that the filter reads
+	// The engine cuts positions down to 1/32 of a pixel; this rounds them
+	uint32_t sample(int32_t i) const { return fixed(position(i) + 1 / 64.0); }
+
+	// The source pixels that are read
 	int32_t first() const
 	{
+		if (!resampled())
+			return (int32_t)start + from;
 		return std::clamp((int32_t)std::floor(position(from)) - kReach - 1, low, high - 1);
 	}
 	int32_t last() const
 	{
+		if (!resampled())
+			return (int32_t)start + to;
 		return std::clamp((int32_t)std::floor(position(to - 1)) + kReach + 2, low + 1, high);
+	}
+
+	// Continue with an image of only the output pixels needed
+	void finish()
+	{
+		start = -from;
+		step = 1;
+		low = 0;
+		high = to - from;
+	}
+	// Continue with an image of only the source pixels that are read
+	void cut()
+	{
+		int32_t cut_low = first(), cut_high = last();
+		start -= cut_low;
+		low = 0;
+		high = cut_high - cut_low;
 	}
 };
 
@@ -91,9 +120,10 @@ static etnablit_rect upright(const etnablit_layer &l, const etnablit_rect &r)
 	return {x0, y0, x1, y1};
 }
 
-static uint32_t fixed(double v)
+// The filter blends into any target, but cannot turn the image
+static bool is_direct(const etnablit_layer &l)
 {
-	return std::lround(v * kOne);
+	return !l.transform;
 }
 
 Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &rects)
@@ -116,68 +146,45 @@ Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &
 	const uint32_t format = find_format(l.buffer->format)->alpha ? DRM_FORMAT_ARGB8888
 								     : DRM_FORMAT_XRGB8888;
 	etnablit_buffer from = *l.buffer;
-	// where the pixels of "from" lie in the layer's buffer
-	int32_t left = 0, top = 0;
-	etnablit_rect bounds = {x.low, y.low, x.high, y.high};
 
-	auto add = [&](bool vertical) {
-		const Axis &a = vertical ? y : x;
-		Pass p = {};
-		// The engine cuts positions down to 1/32 of a pixel; this rounds them
-		uint32_t start = fixed(a.position(a.from) - (vertical ? top : left) + 1 / 64.0);
-		etnablit_rect out = bounds;	// of the result, in its own pixels
-
-		p.vertical = vertical;
-		p.from = from;
-		p.bounds = bounds;
-		p.step = fixed(a.step);
-		if (vertical) {
-			// only the columns that are needed later
-			int32_t c0 = x.resampled() ? x.first() : (int32_t)x.start + x.from;
-			int32_t c1 = x.resampled() ? x.last() : (int32_t)x.start + x.to;
-			if (!s.passes.empty())
-				c0 = 0, c1 = bounds.right;
-			p.x = fixed(c0 + 0.5);
-			p.y = start;
-			out = {0, 0, c1 - c0, a.to - a.from};
-			left += c0;
-		} else {
-			int32_t r0 = y.resampled() ? y.first() : (int32_t)y.start + y.from;
-			int32_t r1 = y.resampled() ? y.last() : (int32_t)y.start + y.to;
-			if (!s.passes.empty())
-				r0 = 0, r1 = bounds.bottom;
-			p.x = start;
-			p.y = fixed(r0 + 0.5);
-			out = {0, 0, a.to - a.from, r1 - r0};
-			top += r0;
+	for (bool last = false; !last;) {
+		last = !(x.resampled() && y.resampled());
+		bool vertical = y.resampled();
+		if (!last) {
+			// whichever order makes the smaller image in between
+			vertical = (int64_t)(x.last() - x.first()) * (y.to - y.from) <=
+				   (int64_t)(y.last() - y.first()) * (x.to - x.from);
 		}
-		p.to = {};
-		p.to.width = out.right;
-		p.to.height = out.bottom;
+
+		Axis &along = vertical ? y : x, &across = vertical ? x : y;
+		Pass p = {vertical, fixed(along.step), from, {x.low, y.low, x.high, y.high}, {}, {}};
+		if (last && is_direct(l)) {
+			s.direct = true;
+			for (const etnablit_rect &r : rects) {
+				etnablit_rect u = upright(l, r);
+				p.windows.push_back({r, x.sample(u.left), y.sample(u.top)});
+			}
+			s.passes.push_back(std::move(p));
+			break;
+		}
+
+		// "across" keeps its source pixels and is only cut
+		uint32_t start = along.sample(along.from), other = fixed(across.first() + 0.5);
+		across.cut();
+		along.finish();
+		p.windows.push_back({{0, 0, x.high, y.high}, vertical ? other : start,
+				     vertical ? start : other});
+		p.to.width = x.high;
+		p.to.height = y.high;
 		p.to.format = format;
 		p.to.offset[0] = s.scratch;
-		p.to.pitch[0] = (out.right * 4 + kPitchAlign - 1) & ~(kPitchAlign - 1);
-		s.scratch += (size_t)p.to.pitch[0] * out.bottom;
+		p.to.pitch[0] = (x.high * 4 + kPitchAlign - 1) & ~(kPitchAlign - 1);
+		s.scratch += (size_t)p.to.pitch[0] * y.high;
 		s.scratch = (s.scratch + kCacheLine - 1) & ~(kCacheLine - 1);
-		s.passes.push_back(p);
 		from = p.to;
-		bounds = out;
-	};
-
-	if (x.resampled() && y.resampled()) {
-		// whichever order makes the smaller image in between
-		bool vertical_first = (int64_t)(x.last() - x.first()) * (y.to - y.from) <=
-				      (int64_t)(y.last() - y.first()) * (x.to - x.from);
-		add(vertical_first);
-		add(!vertical_first);
-	} else {
-		add(y.resampled());
+		s.passes.push_back(std::move(p));
 	}
-
-	// The scratch image holds only the needed part, so the crop can reach outside it
-	s.result = l;
-	s.result.buffer = nullptr;
-	s.result.crop = {(float)-x.from, (float)-y.from, (float)(w - x.from), (float)(h - y.from)};
+	s.crop = {(float)x.start, (float)y.start, (float)(x.start + w), (float)(y.start + h)};
 	return s;
 }
 

@@ -6,7 +6,6 @@
 
 #include "etnablit.h"
 #include "plan.h"
-#include "scale.h"
 #include "stream.h"
 
 namespace eb2d {
@@ -20,15 +19,10 @@ struct Target {
 void emit_fill(Stream &s, const Target &t, const etnablit_rect *rects, size_t count,
 	       uint32_t argb);
 
-// Draws the parts of an unscaled layer that lie in the rectangles. handle: of the
-// layer's buffer; ignored for a solid colour.
-void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
-		const etnablit_rect *rects, size_t count);
-
-// Fills scratch memory with the image described by the scaling. handle: of the
-// layer's buffer.
-void emit_scaling(Stream &s, const Scaling &scaling, const etnablit_layer &l,
-		  uint32_t handle, uint32_t scratch);
+// Draws the parts of a layer that the step lists. handle: of the layer's buffer;
+// ignored for a solid colour. scratch: see Handles.
+void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, const Step &step,
+		uint32_t handle, uint32_t scratch);
 
 // GEM handles of everything a frame uses
 struct Handles {
