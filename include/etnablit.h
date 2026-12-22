@@ -8,6 +8,7 @@
 #ifndef ETNABLIT_H
 #define ETNABLIT_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -103,12 +104,37 @@ void etnablit_close(struct etnablit *eb);
 const struct etnablit_caps *etnablit_get_caps(const struct etnablit *eb);
 
 /*
+ * Can this frame be composed? No file descriptors are needed yet, so they may be
+ * -1. verdicts: receives one entry per layer, or NULL. If only some layers fail,
+ * draw those some other way and pass the result back in as one more layer.
+ *
+ * Not supported yet: scaling and YUV buffers.
+ */
+bool etnablit_can_compose(struct etnablit *eb, const struct etnablit_frame *frame,
+			  enum etnablit_verdict *verdicts);
+
+/*
+ * Draw a frame. Fails with -EINVAL if etnablit_can_compose() would say no.
+ * out_fence_fd: receives a sync file that signals when the target is ready and the
+ * layers are no longer read, or NULL to wait here.
+ */
+int etnablit_compose(struct etnablit *eb, const struct etnablit_frame *frame,
+		     int *out_fence_fd);
+
+/*
+ * Helpers for single operations. They do not wait for fences first.
+ *
  * Fill a rectangle with a colour given as 0xAARRGGBB, replacing what is there.
  * rect: NULL for the whole buffer.
  * out_fence_fd: receives a sync file to wait on, or NULL to wait here.
  */
 int etnablit_fill(struct etnablit *eb, const struct etnablit_buffer *target,
 		  const struct etnablit_rect *rect, uint32_t argb, int *out_fence_fd);
+
+/* Copy a rectangle to x, y in the target. rect: NULL for the whole source. */
+int etnablit_copy(struct etnablit *eb, const struct etnablit_buffer *target, int32_t x,
+		  int32_t y, const struct etnablit_buffer *source,
+		  const struct etnablit_rect *rect, int *out_fence_fd);
 
 #ifdef __cplusplus
 }

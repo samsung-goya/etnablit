@@ -89,7 +89,7 @@ static void checker_finds_mistakes()
 	});
 	refused("unknown register", [&](Stream &s) {
 		good(s);
-		s.state(VIVS_DE_ROT_ANGLE, 0);
+		s.state(VIVS_DE_DEST_ROTATION_HEIGHT, 0);
 	});
 	refused("cannot take a buffer", [&](Stream &s) {
 		good(s);
@@ -120,6 +120,45 @@ static void checker_finds_mistakes()
 		s.words.push_back(0xf8000000);
 		s.words.push_back(0);
 	});
+	etnablit_layer l = {};
+	l.buffer = &b;
+	l.crop = {0, 0, 64, 32};
+	l.dst = all;
+	l.alpha = 255;
+	auto blit = [&](Stream &s, uint32_t angle) {
+		s.begin();
+		emit_layer(s, t, l, 7, &all, 1);
+		s.flush();
+		s.state(VIVS_DE_ROT_ANGLE, angle);
+		s.draw_begin(1);
+		s.draw_rect(0, 0, 64, 32);
+		s.draw_end();
+		s.end();
+	};
+	refused("unsafe rotation", [&](Stream &s) { blit(s, 1 << 3); });
+	refused("reads 64x32 at", [&](Stream &s) { blit(s, DE_ROT_MODE_ROT270); });
+	refused("same source", [&](Stream &s) {
+		s.begin();
+		emit_layer(s, t, l, 7, &all, 1);
+		s.draw_begin(2);
+		s.draw_rect(0, 0, 8, 8);
+		s.draw_rect(8, 0, 16, 8);
+		s.draw_end();
+		s.end();
+	});
+	refused("was not flushed", [&](Stream &s) {
+		s.begin();
+		emit_fill(s, t, &all, 1, 0);
+		emit_layer(s, t, l, 7, &all, 1);
+		s.end();
+	});
+	refused("source outside", [&](Stream &s) {
+		etnablit_buffer big = b;
+		big.height = 40;
+		l.buffer = &big;
+		blit(s, 0);
+		l.buffer = &b;
+	});
 	refused("bad stream size", [&](Stream &s) {
 		good(s);
 		s.words.push_back(0);
@@ -149,6 +188,7 @@ static void random_fills(double seconds)
 
 		s.begin();
 		for (const Step &step : make_plan(r.frame)) {
+			s.flush();
 			emit_fill(s, {&r.target, 1}, step.rects.data(), step.rects.size(), 0);
 			want.insert(want.end(), step.rects.begin(), step.rects.end());
 		}
@@ -175,10 +215,66 @@ static void random_fills(double seconds)
 	CHECK(same(many, drawn), "1000 rectangles: %zu drawn", drawn.size());
 }
 
+// Whole frames, as compose() sends them
+static void random_frames(double seconds)
+{
+	int n = 0, split = 0;
+	size_t largest = 0;
+
+	for (double end = now() + seconds; now() < end; n++) {
+		FrameOptions o;
+		o.max_layers = ETNABLIT_MAX_LAYERS;
+		o.scaling = o.yuv = false;
+		RandomFrame r(o, 200, 100);
+		std::map<uint32_t, size_t> memory = {{1000, r.target_size}};
+		std::vector<uint32_t> handles;
+		for (size_t i = 0; i < r.layers.size(); i++) {
+			handles.push_back(i);
+			memory[i] = r.sizes[i];
+		}
+		std::vector<Stream> jobs = emit_frame(r.frame, 1000, handles.data());
+		for (const Stream &s : jobs) {
+			std::string e = check_stream(s, memory);
+			CHECK(e.empty(), "frame %d: %s", n, e.c_str());
+			largest = std::max(largest, s.words.size() * 4);
+		}
+		split += jobs.size() > 1;
+	}
+	printf("  %d frames, at most %zu bytes per job, %d in several jobs\n", n, largest, split);
+
+	// Crossing opaque bars cut each other into as many pieces as possible
+	etnablit_buffer target, source;
+	std::map<uint32_t, size_t> memory;
+	memory[0] = lay_out(target, 1024, 600, DRM_FORMAT_XRGB8888);
+	memory[1] = lay_out(source, 1024, 600, DRM_FORMAT_ARGB8888);
+	std::vector<etnablit_layer> bars(ETNABLIT_MAX_LAYERS);
+	std::vector<uint32_t> handles(ETNABLIT_MAX_LAYERS, 1);
+	for (int i = 0; i < ETNABLIT_MAX_LAYERS; i++) {
+		etnablit_layer &l = bars[i];
+		l = {};
+		l.alpha = 255;
+		l.buffer = &source;
+		l.dst = i < 8 ? etnablit_rect{0, 0, 1024, 600}
+		      : i % 2 ? etnablit_rect{i * 30, 0, i * 30 + 10, 600}
+			      : etnablit_rect{0, i * 18, 1024, i * 18 + 6};
+		l.blend = i < 8 ? ETNABLIT_BLEND_PREMULTIPLIED : ETNABLIT_BLEND_NONE;
+		l.crop = {0, 0, (float)(l.dst.right - l.dst.left),
+			  (float)(l.dst.bottom - l.dst.top)};
+	}
+	etnablit_frame f = {&target, 0, bars.data(), ETNABLIT_MAX_LAYERS};
+	std::vector<Stream> jobs = emit_frame(f, 0, handles.data());
+	for (const Stream &s : jobs) {
+		std::string e = check_stream(s, memory);
+		CHECK(e.empty(), "bars: %s", e.c_str());
+	}
+	CHECK(jobs.size() > 1, "the bars fit into one job; make this test harder");
+}
+
 int main(int argc, char **argv)
 {
 	double seconds = test_setup(argc, argv);
 	checker_finds_mistakes();
 	random_fills(seconds);
+	random_frames(seconds);
 	return test_result();
 }

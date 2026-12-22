@@ -15,7 +15,7 @@ install_headers('include/etnablit.h')
 executable('etnablit-info', 'tools/etnablit-info.cpp', link_with: lib,
   include_directories: [public, private], install: true)
 # needs the GPU, so "meson test" does not run it
-executable('test_gpu', 'tests/test_gpu.cpp', link_with: lib,
+executable('test_gpu', 'tests/test_gpu.cpp', 'tests/reference.cpp', link_with: lib,
   include_directories: [public, private])
 
 # These run anywhere. Pass more time or a seed by hand: test_plan [seconds] [seed]

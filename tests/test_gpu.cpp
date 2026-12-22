@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <vector>
 
 #include <drm/drm_fourcc.h>
 #include <sys/mman.h>
@@ -13,6 +15,8 @@
 #include "check.h"
 #include "device.h"
 #include "etnablit.h"
+#include "random_frame.h"
+#include "reference.h"
 
 using namespace eb2d;
 
@@ -24,24 +28,29 @@ struct Image {
 	uint32_t handle = 0;
 	size_t size = 0;
 
-	Image(uint32_t w, uint32_t h, uint32_t format, uint32_t bytes)
+	Image(const etnablit_buffer &layout, size_t bytes) : b(layout), size(bytes)
 	{
-		b.width = w;
-		b.height = h;
-		b.format = format;
-		b.pitch[0] = (w * bytes + 15) & ~15u;
-		size = b.pitch[0] * h;
 		if (allocator.alloc(size, &handle) || allocator.export_fd(handle, &b.fd[0]) ||
 		    allocator.map(handle, size, (void **)&map)) {
 			printf("out of memory\n");
 			exit(1);
 		}
 	}
+	Image(uint32_t w, uint32_t h, uint32_t format) : Image(make_layout(w, h, format)) {}
+	Image(const Image &) = delete;
 	~Image()
 	{
 		munmap(map, size);
 		close(b.fd[0]);
 		allocator.close_handle(handle);
+	}
+	Planes planes() const { return {{map, map + b.offset[1], map + b.offset[2]}}; }
+	void randomize()
+	{
+		allocator.cpu_begin(handle, true);
+		for (size_t i = 0; i + 4 <= size; i += 4)
+			*(uint32_t *)(map + i) = (uint32_t)rand() * 2654435761u;
+		allocator.cpu_end(handle);
 	}
 	void set(uint8_t v)
 	{
@@ -49,6 +58,15 @@ struct Image {
 		memset(map, v, size);
 		allocator.cpu_end(handle);
 	}
+
+private:
+	static std::pair<etnablit_buffer, size_t> make_layout(uint32_t w, uint32_t h, uint32_t f)
+	{
+		etnablit_buffer b;
+		size_t size = lay_out(b, w, h, f);
+		return {b, size};
+	}
+	Image(const std::pair<etnablit_buffer, size_t> &l) : Image(l.first, l.second) {}
 };
 
 static etnablit *open_or_die()
@@ -62,43 +80,41 @@ static etnablit *open_or_die()
 	return eb;
 }
 
-struct Format {
-	const char *name;
-	uint32_t fourcc, bytes;
-	uint32_t mask;	// bits that must match; X bits may hold anything
-};
-static const Format formats[] = {
-	{"ARGB8888", DRM_FORMAT_ARGB8888, 4, 0xffffffff},
-	{"XRGB8888", DRM_FORMAT_XRGB8888, 4, 0x00ffffff},
-	{"ABGR8888", DRM_FORMAT_ABGR8888, 4, 0xffffffff},
-	{"XBGR8888", DRM_FORMAT_XBGR8888, 4, 0x00ffffff},
-	{"RGB565", DRM_FORMAT_RGB565, 2, 0xffff},
-};
-
-static uint32_t pack(const Format &f, uint32_t argb)
+static const char *name(uint32_t fourcc)
 {
-	uint32_t r = argb >> 16 & 255, g = argb >> 8 & 255, b = argb & 255;
-	if (f.bytes == 2)
-		return r >> 3 << 11 | g >> 2 << 5 | b >> 3;
-	if (f.fourcc == DRM_FORMAT_ABGR8888 || f.fourcc == DRM_FORMAT_XBGR8888)
-		return (argb & 0xff000000) | b << 16 | g << 8 | r;
-	return argb;
+	static char text[4][5];
+	static int next;
+	char *s = text[next++ & 3];
+	memcpy(s, &fourcc, 4);
+	return s;
 }
 
-// Counts wrong pixels: `want` inside r, the byte `old` outside it
-static int wrong(Image &im, const Format &f, const etnablit_rect &r, uint32_t want, uint8_t old)
+static uint32_t load_pixel(const uint8_t *p, uint32_t format)
 {
+	uint32_t v = 0;
+	memcpy(&v, p, bytes_per_pixel(format));
+	return v;
+}
+
+// Counts wrong pixels: the colour inside r, the byte `old` outside it
+static int wrong(Image &im, const etnablit_rect &r, uint32_t argb, uint8_t old)
+{
+	const uint32_t f = im.b.format, bytes = bytes_per_pixel(f);
+	// unused bits may hold anything
+	const uint32_t mask = pack(f, {255, 255, 255, 255}) &
+			      ~(bytes == 4 ? pack(f, {0, 0, 0, 0}) : 0);
+	const uint32_t want = pack(f, unpack(DRM_FORMAT_ARGB8888, argb));
 	int bad = 0;
+
 	allocator.cpu_begin(im.handle, false);
 	for (int y = 0; y < (int)im.b.height; y++)
 		for (int x = 0; x < (int)im.b.width; x++) {
-			uint32_t v = 0;
-			memcpy(&v, im.map + y * im.b.pitch[0] + x * f.bytes, f.bytes);
+			uint32_t v = load_pixel(im.map + y * im.b.pitch[0] + x * bytes, f);
 			bool in = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
-			uint32_t w = in ? want : old * 0x01010101u;
-			uint32_t mask = in ? f.mask : f.bytes == 2 ? 0xffff : ~0u;
-			if ((v ^ w) & mask && !bad++ && failures < 20)
-				printf("  %s (%d,%d) is %08x, expected %08x\n", f.name, x, y, v, w & mask);
+			uint32_t outside = (old * 0x01010101u) & (bytes == 2 ? 0xffff : ~0u);
+			if ((in ? (v ^ want) & mask : v ^ outside) && !bad++ && failures < 20)
+				printf("  %s (%d,%d) is %08x, expected %08x\n", name(f), x, y, v,
+				       in ? want & mask : outside);
 		}
 	allocator.cpu_end(im.handle);
 	return bad;
@@ -107,14 +123,14 @@ static int wrong(Image &im, const Format &f, const etnablit_rect &r, uint32_t wa
 static void fill_formats()
 {
 	etnablit *eb = open_or_die();
-	for (const Format &f : formats) {
-		Image im(131, 67, f.fourcc, f.bytes);
+	for (uint32_t f : kRgbFormats) {
+		Image im(131, 67, f);
 		for (uint32_t c : {0xff4080c0u, 0x00000000u, 0xffffffffu, 0x80123456u}) {
 			im.set(0xa5);
 			int ret = etnablit_fill(eb, &im.b, nullptr, c, nullptr);
-			CHECK(!ret, "%s: %s", f.name, strerror(-ret));
-			int bad = wrong(im, f, {0, 0, 131, 67}, pack(f, c), 0xa5);
-			CHECK(!bad, "%s colour %08x: %d wrong pixels", f.name, c, bad);
+			CHECK(!ret, "%s: %s", name(f), strerror(-ret));
+			int bad = wrong(im, {0, 0, 131, 67}, c, 0xa5);
+			CHECK(!bad, "%s colour %08x: %d wrong pixels", name(f), c, bad);
 		}
 	}
 	etnablit_close(eb);
@@ -125,9 +141,9 @@ static void fill_random_rects(double seconds)
 	etnablit *eb = open_or_die();
 	int n = 0;
 	for (double end = now() + seconds; now() < end; n++) {
-		const Format &f = formats[rand() % 5];
+		uint32_t f = kRgbFormats[pick(0, 13)];
 		int w = 1 + rand() % 200, h = 1 + rand() % 100;
-		Image im(w, h, f.fourcc, f.bytes);
+		Image im(w, h, f);
 		etnablit_rect r;
 		r.left = rand() % w;
 		r.top = rand() % h;
@@ -137,8 +153,8 @@ static void fill_random_rects(double seconds)
 		im.set(n);
 		int ret = etnablit_fill(eb, &im.b, &r, c, nullptr);
 		CHECK(!ret, "%s", strerror(-ret));
-		int bad = wrong(im, f, r, pack(f, c), n);
-		CHECK(!bad, "%s %dx%d rect %d,%d-%d,%d: %d wrong", f.name, w, h, r.left, r.top,
+		int bad = wrong(im, r, c, n);
+		CHECK(!bad, "%s %dx%d rect %d,%d-%d,%d: %d wrong", name(f), w, h, r.left, r.top,
 		      r.right, r.bottom, bad);
 	}
 	etnablit_close(eb);
@@ -157,7 +173,7 @@ static void contexts_are_separate(double seconds)
 
 	for (int i = 0; i < N; i++) {
 		eb[i] = open_or_die();
-		im[i] = new Image(128, 64, DRM_FORMAT_ARGB8888, 4);
+		im[i] = new Image(128, 64, DRM_FORMAT_ARGB8888);
 		colour[i] = i;
 		CHECK(!etnablit_fill(eb[i], &im[i]->b, nullptr, i, nullptr), "fill");
 	}
@@ -169,13 +185,13 @@ static void contexts_are_separate(double seconds)
 			etnablit_close(eb[k]);
 			delete im[k];
 			eb[k] = open_or_die();
-			im[k] = new Image(128, 64, DRM_FORMAT_ARGB8888, 4);
+			im[k] = new Image(128, 64, DRM_FORMAT_ARGB8888);
 			opened++;
 		}
 		colour[k] = 0x01000000u + n;
 		CHECK(!etnablit_fill(eb[k], &im[k]->b, nullptr, colour[k], nullptr), "fill");
 		for (int i = 0; i < N; i++) {
-			int bad = wrong(*im[i], formats[0], all, colour[i], 0);
+			int bad = wrong(*im[i], all, colour[i], 0);
 			CHECK(!bad, "job %d in context %d: %d wrong pixels in %d", n, k, bad, i);
 		}
 	}
@@ -189,7 +205,7 @@ static void contexts_are_separate(double seconds)
 static void bad_arguments()
 {
 	etnablit *eb = open_or_die();
-	Image im(64, 64, DRM_FORMAT_ARGB8888, 4);
+	Image im(64, 64, DRM_FORMAT_ARGB8888);
 	auto refused = [&](etnablit_buffer b, etnablit_rect r) {
 		return etnablit_fill(eb, &b, &r, 0, nullptr) == -EINVAL;
 	};
@@ -206,7 +222,351 @@ static void bad_arguments()
 	b = im.b;
 	b.modifier = DRM_FORMAT_MOD_VIVANTE_TILED;
 	CHECK(refused(b, ok), "modifier");
+	// larger than the memory behind it
+	b = im.b;
+	b.height = 4096;
+	CHECK(refused(b, {0, 0, 64, 4096}), "past the end of the target");
+
+	etnablit_layer l = {};
+	l.buffer = &b;
+	l.crop = {0, 0, 64, 64};
+	l.dst = ok;
+	l.alpha = 255;
+	l.acquire_fence = -1;
+	etnablit_frame f = {&im.b, 0, &l, 1};
+	CHECK(etnablit_can_compose(eb, &f, nullptr), "the description alone looks fine");
+	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "past the end of a layer");
+	b = im.b;
+	l.dst.right = 32;
+	enum etnablit_verdict v = ETNABLIT_OK;
+	CHECK(!etnablit_can_compose(eb, &f, &v) && v == ETNABLIT_BAD_SCALE, "scaling: %d", v);
+	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "scaling");
+	l.dst = ok;
+	l.acquire_fence = im.b.fd[0];	// not a fence
+	CHECK(etnablit_compose(eb, &f, nullptr) < 0, "a bad fence must be an error");
+	std::vector<etnablit_layer> many(ETNABLIT_MAX_LAYERS + 1, l);
+	f.layers = many.data();
+	f.num_layers = many.size();
+	CHECK(!etnablit_can_compose(eb, &f, nullptr), "too many layers");
 	etnablit_close(eb);
+}
+
+// Largest difference per channel
+struct Difference {
+	int color = 0, alpha = 0;
+	int x = 0, y = 0;	// of the first wrong pixel
+	uint32_t got = 0, want = 0;
+	int count = 0;		// pixels beyond the tolerance
+};
+
+// An error of one can change a 4 bit channel by a whole step, which is 17
+static int steps(int tolerance, int bits)
+{
+	return bits ? tolerance * (255 / ((1 << bits) - 1)) + (tolerance && bits < 8) : 255;
+}
+
+// Tolerances are in units of 8 bit colour, before rounding to the target's format
+static Difference compare(const Image &im, const std::vector<uint8_t> &want, int color_tolerance,
+			  int alpha_tolerance)
+{
+	const uint32_t f = im.b.format, bytes = bytes_per_pixel(f);
+	const Color low = unpack(f, 0);		// 255 where a channel is missing
+	const int alpha_bits = low.a ? 0 : bytes == 4 ? 8 : unpack(f, 0x1000).a ? 4 : 1;
+	const int color_bits = bytes == 4 ? 8 : alpha_bits == 4 || f == DRM_FORMAT_XRGB4444 ? 4 : 5;
+	Difference d;
+
+	color_tolerance = steps(color_tolerance, color_bits);
+	alpha_tolerance = steps(alpha_tolerance, alpha_bits);
+	allocator.cpu_begin(im.handle, false);
+	for (int y = 0; y < (int)im.b.height; y++)
+		for (int x = 0; x < (int)im.b.width; x++) {
+			size_t at = y * im.b.pitch[0] + x * bytes;
+			uint32_t v = load_pixel(im.map + at, f);
+			uint32_t w = load_pixel(want.data() + at, f);
+			Color a = unpack(f, v), b = unpack(f, w);
+			int c = std::max({abs(a.r - b.r), abs(a.g - b.g), abs(a.b - b.b)});
+			int alpha = abs(a.a - b.a);
+			d.color = std::max(d.color, c);
+			d.alpha = std::max(d.alpha, alpha);
+			if ((c > color_tolerance || alpha > alpha_tolerance) && !d.count++)
+				d.x = x, d.y = y, d.got = v, d.want = w;
+		}
+	allocator.cpu_end(im.handle);
+	return d;
+}
+
+// Draws the frame on the GPU and the CPU. images[i] holds layer i, or nullptr.
+static Difference run(etnablit *eb, etnablit_frame f, const std::vector<Image *> &images,
+		      int color_tolerance, int alpha_tolerance)
+{
+	Image target(*f.target, f.target->pitch[0] * f.target->height);
+	std::vector<uint8_t> want(target.size);
+	std::vector<Planes> planes;
+
+	target.set(0x5a);
+	f.target = &target.b;
+	int ret = etnablit_compose(eb, &f, nullptr);
+	CHECK(!ret, "compose: %s", strerror(-ret));
+
+	for (Image *im : images) {
+		if (im)
+			allocator.cpu_begin(im->handle, false);
+		planes.push_back(im ? im->planes() : Planes{});
+	}
+	ref_render(f, planes.data(), {{want.data()}});
+	for (Image *im : images)
+		if (im)
+			allocator.cpu_end(im->handle);
+	return compare(target, want, color_tolerance, alpha_tolerance);
+}
+
+static Difference one_layer(etnablit *eb, uint32_t target_format, Image &source,
+			    etnablit_layer l, uint32_t background, int color_tolerance = 0,
+			    int alpha_tolerance = 0)
+{
+	int w = source.b.width, h = source.b.height;
+	etnablit_buffer t;
+
+	if (l.transform & ETNABLIT_ROT_90)
+		std::swap(w, h);
+	lay_out(t, w + 5, h + 3, target_format);
+	l.buffer = &source.b;
+	l.crop = {0, 0, (float)source.b.width, (float)source.b.height};
+	l.dst = {2, 1, 2 + w, 1 + h};
+	l.acquire_fence = -1;
+	etnablit_frame f = {&t, background, &l, 1};
+	return run(eb, f, {&source}, color_tolerance, alpha_tolerance);
+}
+
+#define CHECK_SAME(d, ...)                                                             \
+	do {                                                                           \
+		if ((d).count) {                                                       \
+			CHECK(false, __VA_ARGS__);                                     \
+			if (failures < 20)                                             \
+				printf("  %d pixels, first (%d,%d) %08x expected "     \
+				       "%08x, largest error %d, alpha %d\n",           \
+				       (d).count, (d).x, (d).y, (d).got, (d).want,     \
+				       (d).color, (d).alpha);                          \
+		}                                                                      \
+	} while (0)
+
+static void layer_formats()
+{
+	etnablit *eb = open_or_die();
+	etnablit_layer l = {};
+	l.alpha = 255;
+	for (uint32_t from : kRgbFormats)
+		for (uint32_t to : kRgbFormats) {
+			Image source(67, 41, from);
+			source.randomize();
+			Difference d = one_layer(eb, to, source, l, 0xff204060);
+			CHECK_SAME(d, "%s to %s", name(from), name(to));
+		}
+	etnablit_close(eb);
+}
+
+static void layer_transforms()
+{
+	etnablit *eb = open_or_die();
+	etnablit_layer l = {};
+	l.alpha = 255;
+	for (uint32_t format : {DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565})
+		for (l.transform = 0; l.transform < 8; l.transform++) {
+			Image source(67, 41, format);
+			source.randomize();
+			Difference d = one_layer(eb, DRM_FORMAT_ARGB8888, source, l, 0);
+			CHECK_SAME(d, "%s transform %u", name(format), l.transform);
+		}
+	etnablit_close(eb);
+}
+
+static void layer_blending()
+{
+	etnablit *eb = open_or_die();
+	etnablit_layer l = {};
+	int color = 0, alpha = 0;
+	for (uint32_t format : {DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB4444})
+		for (int blend = 0; blend < 3; blend++)
+			for (int a : {255, 254, 200, 128, 127, 60, 1, 0}) {
+				Image source(128, 64, format);
+				source.randomize();
+				l.blend = (etnablit_blend)blend;
+				l.alpha = a;
+				// both alphas together depend on a rounding we only know to 1
+				bool both = a != 255 && blend && format != DRM_FORMAT_XRGB8888;
+				Difference d = one_layer(eb, DRM_FORMAT_ARGB8888, source, l,
+							 0xc0ff8010, both, 2);
+				CHECK_SAME(d, "%s blend %d alpha %d", name(format), blend, a);
+				color = std::max(color, d.color);
+				alpha = std::max(alpha, d.alpha);
+			}
+	printf("  largest error: colour %d, alpha %d\n", color, alpha);
+	etnablit_close(eb);
+}
+
+static void random_layers(double seconds)
+{
+	etnablit *eb = open_or_die();
+	int n = 0, color = 0, alpha = 0;
+	for (double end = now() + seconds; now() < end; n++) {
+		FrameOptions o;
+		o.scaling = o.yuv = false;
+		o.max_layers = n % 10 ? 6 : ETNABLIT_MAX_LAYERS;
+		RandomFrame r(o, 160, 100);
+		std::vector<std::unique_ptr<Image>> images;
+		std::vector<Image *> list;
+		int inexact = 0, blended = 0;
+
+		for (size_t i = 0; i < r.layers.size(); i++) {
+			etnablit_layer &l = r.layers[i];
+			images.push_back(nullptr);
+			if (l.buffer) {
+				images[i] = std::make_unique<Image>(r.buffers[i], r.sizes[i]);
+				images[i]->randomize();
+				r.buffers[i] = images[i]->b;
+			}
+			list.push_back(images[i].get());
+			blended += l.alpha != 255 || l.blend != ETNABLIT_BLEND_NONE;
+			inexact += l.alpha != 255 && l.blend != ETNABLIT_BLEND_NONE;
+		}
+		Difference d = run(eb, r.frame, list, inexact, 2 * blended);
+		CHECK_SAME(d, "frame %d: %zu layers on %s %ux%u", n, r.layers.size(),
+			   name(r.target.format), r.target.width, r.target.height);
+		if (bytes_per_pixel(r.target.format) == 4) {
+			color = std::max(color, d.color);
+			alpha = std::max(alpha, d.alpha);
+		}
+	}
+	printf("  %d frames, largest error with 8 bit colour: %d, alpha %d\n", n, color, alpha);
+	etnablit_close(eb);
+}
+
+static void copies(double seconds)
+{
+	etnablit *eb = open_or_die();
+	int n = 0;
+	for (double end = now() + seconds; now() < end; n++) {
+		uint32_t format = kRgbFormats[pick(0, 13)];
+		Image source(pick(1, 200), pick(1, 100), format);
+		Image target(pick(1, 200), pick(1, 100), format);
+		int w = pick(1, std::min(source.b.width, target.b.width));
+		int h = pick(1, std::min(source.b.height, target.b.height));
+		int sx = pick(0, source.b.width - w), sy = pick(0, source.b.height - h);
+		int x = pick(0, target.b.width - w), y = pick(0, target.b.height - h);
+		int bytes = bytes_per_pixel(format);
+
+		source.randomize();
+		target.set(0x5a);
+		etnablit_rect r = {sx, sy, sx + w, sy + h};
+		int ret = etnablit_copy(eb, &target.b, x, y, &source.b, &r, nullptr);
+		CHECK(!ret, "%s", strerror(-ret));
+
+		std::vector<uint8_t> want(target.size, 0x5a);
+		allocator.cpu_begin(source.handle, false);
+		for (int i = 0; i < h; i++)
+			for (int k = 0; k < w; k++) {
+				Color c = unpack(format, load_pixel(source.map + (sy + i) *
+						 source.b.pitch[0] + (sx + k) * bytes, format));
+				uint32_t v = pack(format, c);
+				memcpy(want.data() + (y + i) * target.b.pitch[0] +
+				       (x + k) * bytes, &v, bytes);
+			}
+		allocator.cpu_end(source.handle);
+		Difference d = compare(target, want, 0, 0);
+		CHECK_SAME(d, "copy %d: %s %dx%d", n, name(format), w, h);
+	}
+	printf("  %d copies\n", n);
+	etnablit_close(eb);
+}
+
+// A typical screen at the panel's size: app, two bars, a translucent dialog
+struct Screen {
+	std::vector<std::unique_ptr<Image>> images;
+	std::vector<Image *> list;
+	std::vector<etnablit_layer> layers;
+	etnablit_buffer target;
+	etnablit_frame frame;
+
+	Screen()
+	{
+		lay_out(target, 1024, 600, DRM_FORMAT_XRGB8888);
+		add({0, 0, 1024, 600}, DRM_FORMAT_XBGR8888, ETNABLIT_BLEND_NONE, 255);
+		add({0, 25, 1024, 552}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 255);
+		add({0, 0, 1024, 25}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 255);
+		add({0, 552, 1024, 600}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 255);
+		add({212, 150, 812, 450}, DRM_FORMAT_ABGR8888, ETNABLIT_BLEND_PREMULTIPLIED, 200);
+		frame = {&target, 0, layers.data(), (uint32_t)layers.size()};
+	}
+	void add(etnablit_rect d, uint32_t format, etnablit_blend blend, uint8_t alpha)
+	{
+		int w = d.right - d.left, h = d.bottom - d.top;
+		images.push_back(std::make_unique<Image>(w, h, format));
+		images.back()->randomize();
+		list.push_back(images.back().get());
+		etnablit_layer l = {};
+		l.buffer = &images.back()->b;
+		l.crop = {0, 0, (float)w, (float)h};
+		l.dst = d;
+		l.blend = blend;
+		l.alpha = alpha;
+		l.acquire_fence = -1;
+		layers.push_back(l);
+	}
+};
+
+static void full_screen()
+{
+	etnablit *eb = open_or_die();
+	Screen s;
+	Difference d = run(eb, s.frame, s.list, 1, 255);
+	CHECK_SAME(d, "full screen");
+
+	Image target(1024, 600, DRM_FORMAT_XRGB8888);
+	s.frame.target = &target.b;
+	const int n = 100;
+	clock_t cpu = clock();
+	double start = now();
+	for (int i = 0; i < n; i++)
+		CHECK(!etnablit_compose(eb, &s.frame, nullptr), "compose");
+	printf("  1024x600, 5 layers: %.2f ms per frame, of which %.2f ms on the CPU\n",
+	       (now() - start) * 1000 / n, (clock() - cpu) * 1000.0 / CLOCKS_PER_SEC / n);
+	etnablit_close(eb);
+}
+
+// Two contexts hand buffers to each other without waiting on the CPU
+static void fences()
+{
+	etnablit *a = open_or_die(), *b = open_or_die();
+	Image middle(1024, 600, DRM_FORMAT_XRGB8888), last(1024, 600, DRM_FORMAT_XRGB8888);
+	int pending = 0;
+
+	for (int i = 0; i < 20; i++) {
+		uint32_t color = 0xff000000u | (uint32_t)rand();
+		int first = -1, done = -1;
+		CHECK(!etnablit_fill(a, &middle.b, nullptr, color, &first) && first >= 0, "fill");
+
+		// the same fence twice, so that merging is used too
+		etnablit_layer l[2] = {};
+		for (int k = 0; k < 2; k++) {
+			l[k].buffer = &middle.b;
+			l[k].crop = {0, 0, 1024, 300};
+			l[k].dst = {0, k * 300, 1024, k * 300 + 300};
+			l[k].alpha = 255;
+			l[k].acquire_fence = first;
+		}
+		etnablit_frame f = {&last.b, 0, l, 2};
+		CHECK(!etnablit_compose(b, &f, &done) && done >= 0, "compose");
+		pending += fence_wait(done, 0) == -ETIME;
+		CHECK(!fence_wait(done, 3000), "wait");
+		CHECK(!fence_wait(first, 0), "the first job must be finished as well");
+		int bad = wrong(last, {0, 0, 1024, 600}, color, 0);
+		CHECK(!bad, "round %d: %d wrong pixels", i, bad);
+		close(first);
+		close(done);
+	}
+	CHECK(pending, "compose always waited for the GPU");
+	etnablit_close(a);
+	etnablit_close(b);
 }
 
 int main(int argc, char **argv)
@@ -221,6 +581,20 @@ int main(int argc, char **argv)
 	bad_arguments();
 	puts("fill_random_rects");
 	fill_random_rects(seconds);
+	puts("layer_formats");
+	layer_formats();
+	puts("layer_transforms");
+	layer_transforms();
+	puts("layer_blending");
+	layer_blending();
+	puts("random_layers");
+	random_layers(seconds);
+	puts("copies");
+	copies(seconds);
+	puts("full_screen");
+	full_screen();
+	puts("fences");
+	fences();
 	puts("contexts_are_separate");
 	contexts_are_separate(seconds);
 	return test_result();

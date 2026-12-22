@@ -208,6 +208,13 @@ static int mul(int v, int k)
 	return v * (k + (k >> 7)) >> 8;
 }
 
+// Two alphas multiplied. The engine rounds these differently; this is within 1 of it.
+static int mul_alpha(int a, int b)
+{
+	int extra = a > 127 && b > 127 ? std::min(a, b) : a > 127 ? b : b > 127 ? a : 0;
+	return (a * b + extra) >> 8;
+}
+
 static Color scale(Color c, int k)
 {
 	return {mul(c.r, k), mul(c.g, k), mul(c.b, k), c.a};
@@ -220,10 +227,11 @@ static Color blend(const etnablit_layer &l, Color s, Color d)
 			return s;
 		s.a = 255;
 	}
-	if (l.blend == ETNABLIT_BLEND_COVERAGE)
-		s = scale(s, s.a);
+	int pixel_alpha = s.a;
 	s = scale(s, l.alpha);
-	s.a = mul(s.a, l.alpha);
+	if (l.blend == ETNABLIT_BLEND_COVERAGE)
+		s = scale(s, pixel_alpha);
+	s.a = mul_alpha(pixel_alpha, l.alpha);
 
 	int k = 255 - s.a;
 	return {std::min(255, s.r + mul(d.r, k)), std::min(255, s.g + mul(d.g, k)),

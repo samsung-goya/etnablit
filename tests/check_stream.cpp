@@ -27,9 +27,15 @@ static const std::set<uint32_t> known = {
 	VIVS_DE_DEST_ADDRESS, VIVS_DE_DEST_STRIDE, VIVS_DE_DEST_ROTATION_CONFIG,
 	VIVS_DE_DEST_CONFIG, VIVS_DE_ROP, VIVS_DE_CLIP_TOP_LEFT, VIVS_DE_CLIP_BOTTOM_RIGHT,
 	VIVS_DE_ALPHA_CONTROL, VIVS_DE_PE_DITHER_LOW, VIVS_DE_PE_DITHER_HIGH,
-	VIVS_DE_CLEAR_PIXEL_VALUE32,
+	VIVS_DE_CLEAR_PIXEL_VALUE32, VIVS_DE_SRC_ADDRESS, VIVS_DE_SRC_STRIDE,
+	VIVS_DE_SRC_ROTATION_CONFIG, VIVS_DE_SRC_CONFIG, VIVS_DE_SRC_ORIGIN, VIVS_DE_SRC_SIZE,
+	VIVS_DE_SRC_ROTATION_HEIGHT, VIVS_DE_CONFIG, VIVS_DE_ROT_ANGLE, VIVS_DE_ALPHA_MODES,
+	VIVS_DE_GLOBAL_SRC_COLOR, VIVS_DE_GLOBAL_DEST_COLOR, VIVS_DE_COLOR_MULTIPLY_MODES,
+	VIVS_DE_PE_TRANSPARENCY, VIVS_DE_PE_CONTROL, VIVS_DE_PATTERN_MASK_LOW,
+	VIVS_DE_PATTERN_MASK_HIGH, VIVS_DE_PATTERN_BG_COLOR, VIVS_DE_PATTERN_FG_COLOR,
+	VIVS_DE_PATTERN_CONFIG,
 };
-static const std::set<uint32_t> addresses = {VIVS_DE_DEST_ADDRESS};
+static const std::set<uint32_t> addresses = {VIVS_DE_DEST_ADDRESS, VIVS_DE_SRC_ADDRESS};
 
 // Registers keep their value between jobs, even those of other programs, so a job
 // has to set everything its commands depend on.
@@ -38,6 +44,24 @@ static const std::set<uint32_t> needed_by_clear = {
 	VIVS_DE_DEST_CONFIG, VIVS_DE_ROP, VIVS_DE_CLIP_TOP_LEFT, VIVS_DE_CLIP_BOTTOM_RIGHT,
 	VIVS_DE_ALPHA_CONTROL, VIVS_DE_PE_DITHER_LOW, VIVS_DE_PE_DITHER_HIGH,
 	VIVS_DE_CLEAR_PIXEL_VALUE32,
+	// these do change what a clear writes
+	VIVS_DE_GLOBAL_SRC_COLOR, VIVS_DE_GLOBAL_DEST_COLOR, VIVS_DE_COLOR_MULTIPLY_MODES,
+	VIVS_DE_PE_TRANSPARENCY, VIVS_DE_PE_CONTROL,
+};
+
+static const std::set<uint32_t> needed_by_blit = {
+	VIVS_DE_DEST_ADDRESS, VIVS_DE_DEST_STRIDE, VIVS_DE_DEST_ROTATION_CONFIG,
+	VIVS_DE_DEST_CONFIG, VIVS_DE_ROP, VIVS_DE_CLIP_TOP_LEFT, VIVS_DE_CLIP_BOTTOM_RIGHT,
+	VIVS_DE_ALPHA_CONTROL, VIVS_DE_ALPHA_MODES, VIVS_DE_PE_DITHER_LOW,
+	VIVS_DE_PE_DITHER_HIGH, VIVS_DE_SRC_ADDRESS, VIVS_DE_SRC_STRIDE,
+	VIVS_DE_SRC_ROTATION_CONFIG, VIVS_DE_SRC_CONFIG, VIVS_DE_SRC_ORIGIN, VIVS_DE_SRC_SIZE,
+	VIVS_DE_SRC_ROTATION_HEIGHT, VIVS_DE_CONFIG, VIVS_DE_ROT_ANGLE,
+	VIVS_DE_GLOBAL_SRC_COLOR, VIVS_DE_GLOBAL_DEST_COLOR, VIVS_DE_COLOR_MULTIPLY_MODES,
+	VIVS_DE_PE_TRANSPARENCY, VIVS_DE_PE_CONTROL,
+};
+static const std::set<uint32_t> needed_by_brush = {
+	VIVS_DE_PATTERN_MASK_LOW, VIVS_DE_PATTERN_MASK_HIGH, VIVS_DE_PATTERN_BG_COLOR,
+	VIVS_DE_PATTERN_FG_COLOR, VIVS_DE_PATTERN_CONFIG,
 };
 
 static uint32_t format_bytes(uint32_t de_format)
@@ -66,6 +90,8 @@ public:
 private:
 	std::string load_state(size_t at);
 	std::string draw(size_t at, unsigned count);
+	std::string source(unsigned count, uint32_t width, uint32_t height);
+	std::string needs(const std::set<uint32_t> &regs) const;
 	uint32_t reg(uint32_t r) const { return state_.at(r); }
 
 	const Stream &s_;
@@ -75,6 +101,7 @@ private:
 	std::map<uint32_t, Reloc> relocs_;	// by word
 	std::optional<uint32_t> semaphore_;	// armed, waiting for a stall
 	int dummies_ = 0;			// still expected after a draw
+	std::vector<etnablit_rect> unflushed_;
 	bool dirty_ = false;			// drawn since the last flush
 	bool flushing_ = false;			// flushed, but not waited for
 };
@@ -121,6 +148,44 @@ std::string Checker::load_state(size_t at)
 	return "";
 }
 
+std::string Checker::needs(const std::set<uint32_t> &regs) const
+{
+	for (uint32_t r : regs)
+		if (!state_.count(r))
+			return text("register %05x was not set", r);
+	return "";
+}
+
+// A blit reads a rectangle of the target rectangle's size, starting at the origin
+std::string Checker::source(unsigned count, uint32_t width, uint32_t height)
+{
+	const Reloc &buffer = bound_[VIVS_DE_SRC_ADDRESS];
+	uint32_t config = reg(VIVS_DE_SRC_CONFIG), stride = reg(VIVS_DE_SRC_STRIDE);
+	uint32_t bytes = format_bytes(config >> 24 & 0x1f);
+	uint32_t w = reg(VIVS_DE_SRC_ROTATION_CONFIG), h = reg(VIVS_DE_SRC_ROTATION_HEIGHT);
+	uint32_t x = reg(VIVS_DE_SRC_ORIGIN) & 0xffff, y = reg(VIVS_DE_SRC_ORIGIN) >> 16;
+	uint32_t angle = reg(VIVS_DE_ROT_ANGLE);
+	bool brush = (reg(VIVS_DE_ROP) & 0xffff) == 0xf0f0;
+
+	// anything but the source angle can hang the GPU
+	if (angle & ~7u || (angle != DE_ROT_MODE_ROT0 && angle != DE_ROT_MODE_ROT270))
+		return "unsafe rotation";
+	if (!bytes || config & ~(0x1f000000u | VIVS_DE_SRC_CONFIG_SWIZZLE__MASK))
+		return "bad source format";
+	if (!w || !h || w > 0xffff || h > 0xffff || stride % 16 || stride > 0x3ffff ||
+	    (uint64_t)w * bytes > stride)
+		return "bad source size";
+	if (buffer.offset + (uint64_t)(h - 1) * stride + w * bytes > sizes_.at(buffer.handle))
+		return "source outside the buffer";
+	if (count > 1 && !brush)
+		return "several rectangles would read the same source";
+	if (angle)
+		std::swap(w, h);
+	if (x + width > w || y + height > h)
+		return text("reads %ux%u at %u,%u of %ux%u", width, height, x, y, w, h);
+	return brush ? needs(needed_by_brush) : "";
+}
+
 std::string Checker::draw(size_t at, unsigned count)
 {
 	if (!state_.count(VIVS_GL_PIPE_SELECT) || reg(VIVS_GL_PIPE_SELECT) != 1)
@@ -129,12 +194,13 @@ std::string Checker::draw(size_t at, unsigned count)
 		return "bad rectangle count";
 	if (!state_.count(VIVS_DE_DEST_CONFIG))
 		return "draw without a target";
-	if ((reg(VIVS_DE_DEST_CONFIG) & VIVS_DE_DEST_CONFIG_COMMAND__MASK) !=
-	    VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
+	uint32_t command = reg(VIVS_DE_DEST_CONFIG) & VIVS_DE_DEST_CONFIG_COMMAND__MASK;
+	bool blit = command == VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT;
+	if (!blit && command != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
 		return "command not supported by this checker yet";
-	for (uint32_t r : needed_by_clear)
-		if (!state_.count(r))
-			return text("register %05x was not set", r);
+	std::string error = needs(blit ? needed_by_blit : needed_by_clear);
+	if (!error.empty())
+		return error;
 
 	const Reloc &target = bound_[VIVS_DE_DEST_ADDRESS];
 	uint32_t bytes = format_bytes(reg(VIVS_DE_DEST_CONFIG) & 0x1f);
@@ -163,7 +229,17 @@ std::string Checker::draw(size_t at, unsigned count)
 		uint64_t end = target.offset + (uint64_t)(bottom - 1) * stride + right * bytes;
 		if (end > sizes_.at(target.handle))
 			return "rectangle outside the buffer";
-		drawn.push_back({(int)left, (int)top, (int)right, (int)bottom});
+		if (blit)
+			error = source(count, right - left, bottom - top);
+		if (!error.empty())
+			return error;
+		etnablit_rect r = {(int)left, (int)top, (int)right, (int)bottom};
+		for (const etnablit_rect &u : unflushed_)
+			if (r.left < u.right && u.left < r.right && r.top < u.bottom &&
+			    u.top < r.bottom)
+				return "draws over something that was not flushed";
+		unflushed_.push_back(r);
+		drawn.push_back(r);
 	}
 	dummies_ = 3;
 	dirty_ = true;
@@ -207,7 +283,7 @@ std::string Checker::run()
 				return "stall without its semaphore";	// waits forever
 			semaphore_.reset();
 			if (flushing_)
-				dirty_ = flushing_ = false;
+				dirty_ = flushing_ = false, unflushed_.clear();
 			break;
 		default:
 			return text("unknown command %08x", w[at]);

@@ -13,7 +13,7 @@ inline int pick(int from, int to) { return from + rand() % (to - from + 1); }
 
 inline const uint32_t kRgbFormats[] = {
 	DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888,
-	DRM_FORMAT_RGBA8888, DRM_FORMAT_RGBX8888, DRM_FORMAT_BGRA8888, DRM_FORMAT_BGRX8888,
+	DRM_FORMAT_RGBA8888, DRM_FORMAT_BGRA8888,
 	DRM_FORMAT_RGB565, DRM_FORMAT_BGR565, DRM_FORMAT_ARGB4444, DRM_FORMAT_XRGB4444,
 	DRM_FORMAT_ABGR4444, DRM_FORMAT_ARGB1555, DRM_FORMAT_XRGB1555, DRM_FORMAT_ABGR1555,
 };
@@ -26,9 +26,9 @@ inline const uint32_t kYuvFormats[] = {
 inline size_t lay_out(etnablit_buffer &b, uint32_t w, uint32_t h, uint32_t format, int extra = 0)
 {
 	auto up = [](uint32_t v) { return (v + 15) & ~15u; };
-	bool wide = true;
-	for (int i = 8; i < 16; i++)
-		wide &= format != kRgbFormats[i];
+	bool wide = false;	// 32 bits per pixel
+	for (int i = 0; i < 6; i++)
+		wide |= format == kRgbFormats[i];
 	bool nv = format == DRM_FORMAT_NV12 || format == DRM_FORMAT_NV21;
 	bool planar = format == DRM_FORMAT_YUV420 || format == DRM_FORMAT_YVU420;
 	bool packed = format == DRM_FORMAT_YUYV || format == DRM_FORMAT_UYVY;
@@ -75,7 +75,7 @@ struct RandomFrame {
 	RandomFrame(const FrameOptions &o, int max_w, int max_h)
 	{
 		int w = pick(1, max_w), h = pick(1, max_h);
-		target_size = lay_out(target, w, h, kRgbFormats[pick(0, 15)], pick(0, 2));
+		target_size = lay_out(target, w, h, kRgbFormats[pick(0, 13)], pick(0, 2));
 		frame = {};
 		frame.background = (uint32_t)rand() * 2654435761u;
 
@@ -127,7 +127,7 @@ struct RandomFrame {
 			}
 			l.crop = {cx, cy, cx + cw, cy + ch};
 			uint32_t format = o.yuv && !pick(0, 3) ? kYuvFormats[pick(0, 5)]
-							       : kRgbFormats[pick(0, 15)];
+							       : kRgbFormats[pick(0, 13)];
 			sizes[i] = lay_out(buffers[i], (int)l.crop.right + 1 + pick(0, 4),
 					   (int)l.crop.bottom + 1 + pick(0, 4), format, pick(0, 2));
 			l.buffer = &buffers[i];

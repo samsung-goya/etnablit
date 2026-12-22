@@ -14,15 +14,15 @@ namespace eb2d {
 	{DRM_FORMAT_##fourcc, DE_FORMAT_##format, DE_SWIZZLE_ARGB, bytes, planes, \
 	 chroma_bytes, false, true, swap_uv, false}
 
+// RGBX8888 and BGRX8888 are missing on purpose: the engine fills in the unused byte
+// before it reorders the channels, which destroys red or blue.
 static const Format formats[] = {
 	RGB(ARGB8888, A8R8G8B8, ARGB, 4, true),
 	RGB(XRGB8888, X8R8G8B8, ARGB, 4, false),
 	RGB(ABGR8888, A8R8G8B8, ABGR, 4, true),
 	RGB(XBGR8888, X8R8G8B8, ABGR, 4, false),
 	RGB(RGBA8888, A8R8G8B8, RGBA, 4, true),
-	RGB(RGBX8888, X8R8G8B8, RGBA, 4, false),
 	RGB(BGRA8888, A8R8G8B8, BGRA, 4, true),
-	RGB(BGRX8888, X8R8G8B8, BGRA, 4, false),
 	RGB(RGB565, R5G6B5, ARGB, 2, false),
 	RGB(BGR565, R5G6B5, ABGR, 2, false),
 	RGB(ARGB4444, A4R4G4B4, ARGB, 2, true),
