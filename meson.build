@@ -14,9 +14,24 @@ install_headers('include/etnablit.h')
 
 executable('etnablit-info', 'tools/etnablit-info.cpp', link_with: lib,
   include_directories: [public, private], install: true)
-# needs the GPU, so "meson test" does not run it
+
+# The demo and the benchmark can also draw with OpenGL ES, to compare
+gles = [dependency('egl', required: false), dependency('glesv2', required: false)]
+have_gles = gles[0].found() and gles[1].found()
+executable('etnablit-demo', 'tools/etnablit-demo.cpp', 'tools/display.cpp', 'tools/scene.cpp',
+  have_gles ? files('tools/gles.cpp') : [], cpp_args: have_gles ? ['-DHAVE_GLES'] : [],
+  dependencies: have_gles ? gles : [], link_with: lib, include_directories: [public, private])
+if have_gles
+  executable('etnablit-bench', 'tools/etnablit-bench.cpp', 'tools/display.cpp',
+    'tools/scene.cpp', 'tools/gles.cpp', dependencies: gles, link_with: lib,
+    include_directories: [public, private])
+endif
+
+# need the GPU, so "meson test" does not run them
 executable('test_gpu', 'tests/test_gpu.cpp', 'tests/reference.cpp', link_with: lib,
   include_directories: [public, private])
+executable('test_fence', 'tests/test_fence.cpp', 'tools/display.cpp', link_with: lib,
+  include_directories: [public, private, 'tools'])
 
 # These run anywhere. Pass more time or a seed by hand: test_plan [seconds] [seed]
 foreach name, extra : {
