@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "format.h"
 
+#include <algorithm>
+
 #include <drm/drm_fourcc.h>
 
 #include "regs/state_2d.xml.h"
@@ -47,6 +49,15 @@ const Format *find_format(uint32_t fourcc)
 	return nullptr;
 }
 
+// Bytes in one row of a plane, without padding
+static uint32_t row_bytes(const Format &f, uint32_t width, int plane)
+{
+	if (plane)
+		return (width + 1) / 2 * f.chroma_bytes;
+	// packed YUV stores pixels in pairs
+	return (f.yuv && f.planes == 1 ? (width + 1) & ~1u : width) * f.bytes;
+}
+
 etnablit_verdict check_buffer(const etnablit_buffer &b)
 {
 	const Format *f = find_format(b.format);
@@ -59,14 +70,29 @@ etnablit_verdict check_buffer(const etnablit_buffer &b)
 		return ETNABLIT_BAD_BOUNDS;
 
 	for (int i = 0; i < f->planes; i++) {
-		uint32_t align = i ? kChromaPitchAlign : kPitchAlign;
-		uint32_t row = i ? (b.width + 1) / 2 * f->chroma_bytes : b.width * f->bytes;
+		uint32_t align = i ? kChromaAlign : kPitchAlign;
 
-		if (b.pitch[i] % align || b.offset[i] % align || b.pitch[i] < row ||
-		    b.pitch[i] > kMaxPitch)
+		if (b.pitch[i] % align || b.offset[i] % align ||
+		    b.pitch[i] < row_bytes(*f, b.width, i) || b.pitch[i] > kMaxPitch)
+			return ETNABLIT_BAD_PITCH;
+		// The engine ignores the chroma pitch and derives it from plane 0
+		if (i && b.pitch[i] != b.pitch[0] * f->chroma_bytes / 2)
 			return ETNABLIT_BAD_PITCH;
 	}
 	return ETNABLIT_OK;
+}
+
+uint64_t buffer_end(const etnablit_buffer &b)
+{
+	const Format *f = find_format(b.format);
+	uint64_t end = 0;
+
+	for (int i = 0; i < f->planes; i++) {
+		uint32_t rows = i ? (b.height + 1) / 2 : b.height;
+		end = std::max(end, b.offset[i] + (uint64_t)(rows - 1) * b.pitch[i] +
+					    row_bytes(*f, b.width, i));
+	}
+	return end;
 }
 
 bool check_target(const etnablit_buffer &b)

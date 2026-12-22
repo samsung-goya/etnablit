@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "check_stream.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <optional>
@@ -33,9 +34,23 @@ static const std::set<uint32_t> known = {
 	VIVS_DE_GLOBAL_SRC_COLOR, VIVS_DE_GLOBAL_DEST_COLOR, VIVS_DE_COLOR_MULTIPLY_MODES,
 	VIVS_DE_PE_TRANSPARENCY, VIVS_DE_PE_CONTROL, VIVS_DE_PATTERN_MASK_LOW,
 	VIVS_DE_PATTERN_MASK_HIGH, VIVS_DE_PATTERN_BG_COLOR, VIVS_DE_PATTERN_FG_COLOR,
-	VIVS_DE_PATTERN_CONFIG,
+	VIVS_DE_PATTERN_CONFIG, VIVS_DE_UPLANE_ADDRESS, VIVS_DE_UPLANE_STRIDE,
+	VIVS_DE_VPLANE_ADDRESS, VIVS_DE_VPLANE_STRIDE, VIVS_DE_STRETCH_FACTOR_LOW,
+	VIVS_DE_STRETCH_FACTOR_HIGH, VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_HIGH,
+	VIVS_DE_VR_SOURCE_ORIGIN_LOW, VIVS_DE_VR_SOURCE_ORIGIN_HIGH,
+	VIVS_DE_VR_TARGET_WINDOW_LOW, VIVS_DE_VR_TARGET_WINDOW_HIGH, VIVS_DE_VR_CONFIG,
 };
-static const std::set<uint32_t> addresses = {VIVS_DE_DEST_ADDRESS, VIVS_DE_SRC_ADDRESS};
+static const std::set<uint32_t> addresses = {
+	VIVS_DE_DEST_ADDRESS, VIVS_DE_SRC_ADDRESS, VIVS_DE_UPLANE_ADDRESS,
+	VIVS_DE_VPLANE_ADDRESS,
+};
+
+static constexpr uint32_t kKernelWords = 77;	// 17 rows of 9 coefficients
+
+static bool is_kernel(uint32_t r)
+{
+	return r >= VIVS_DE_FILTER_KERNEL(0) && r < VIVS_DE_FILTER_KERNEL(kKernelWords);
+}
 
 // Registers keep their value between jobs, even those of other programs, so a job
 // has to set everything its commands depend on.
@@ -64,6 +79,15 @@ static const std::set<uint32_t> needed_by_brush = {
 	VIVS_DE_PATTERN_FG_COLOR, VIVS_DE_PATTERN_CONFIG,
 };
 
+// In addition to those of a blit
+static const std::set<uint32_t> needed_by_filter = {
+	VIVS_DE_UPLANE_ADDRESS, VIVS_DE_UPLANE_STRIDE, VIVS_DE_VPLANE_ADDRESS,
+	VIVS_DE_VPLANE_STRIDE, VIVS_DE_STRETCH_FACTOR_LOW, VIVS_DE_STRETCH_FACTOR_HIGH,
+	VIVS_DE_VR_SOURCE_IMAGE_LOW, VIVS_DE_VR_SOURCE_IMAGE_HIGH,
+	VIVS_DE_VR_SOURCE_ORIGIN_LOW, VIVS_DE_VR_SOURCE_ORIGIN_HIGH,
+	VIVS_DE_VR_TARGET_WINDOW_LOW, VIVS_DE_VR_TARGET_WINDOW_HIGH,
+};
+
 static uint32_t format_bytes(uint32_t de_format)
 {
 	switch (de_format) {
@@ -81,6 +105,39 @@ static uint32_t format_bytes(uint32_t de_format)
 	}
 }
 
+struct Rect {
+	uint32_t left, top, right, bottom;
+	bool empty() const { return left >= right || top >= bottom; }
+};
+
+// A rectangle of memory that a command reads or writes
+struct Access {
+	uint32_t handle;
+	uint64_t offset, stride;
+	uint64_t left, right;		// in bytes
+	uint32_t top, bottom;
+	bool write;
+	unsigned command;
+
+	uint64_t start() const { return offset + top * stride + left; }
+	uint64_t end() const { return offset + (bottom - 1) * stride + right; }
+	bool conflicts(const Access &o) const
+	{
+		if (handle != o.handle || !(write || o.write) || start() >= o.end() ||
+		    o.start() >= end())
+			return false;
+		// In the same image, both can touch the same rows without meeting
+		return offset != o.offset || stride != o.stride ||
+		       (left < o.right && o.left < right && top < o.bottom && o.top < bottom);
+	}
+	// The engine reads garbage from a cache line that the same command writes to
+	bool shares_line(const Access &o) const
+	{
+		return command == o.command && handle == o.handle && write != o.write &&
+		       start() / 64 <= (o.end() - 1) / 64 && o.start() / 64 <= (end() - 1) / 64;
+	}
+};
+
 class Checker {
 public:
 	Checker(const Stream &s, const std::map<uint32_t, size_t> &sizes) : s_(s), sizes_(sizes) {}
@@ -90,7 +147,11 @@ public:
 private:
 	std::string load_state(size_t at);
 	std::string draw(size_t at, unsigned count);
-	std::string source(unsigned count, uint32_t width, uint32_t height);
+	std::string source(unsigned count, const Rect &target);
+	std::string target(const Rect &r);
+	std::string filter(uint32_t start);
+	std::string kernel() const;
+	std::string access(uint32_t address, uint32_t stride, uint32_t bytes, const Rect &r);
 	std::string needs(const std::set<uint32_t> &regs) const;
 	uint32_t reg(uint32_t r) const { return state_.at(r); }
 
@@ -101,7 +162,8 @@ private:
 	std::map<uint32_t, Reloc> relocs_;	// by word
 	std::optional<uint32_t> semaphore_;	// armed, waiting for a stall
 	int dummies_ = 0;			// still expected after a draw
-	std::vector<etnablit_rect> unflushed_;
+	std::vector<Access> unflushed_;
+	unsigned command_ = 0;			// number of the current draw
 	bool dirty_ = false;			// drawn since the last flush
 	bool flushing_ = false;			// flushed, but not waited for
 };
@@ -119,7 +181,7 @@ std::string Checker::load_state(size_t at)
 		uint32_t word = at + 1 + i, value = s_.words[word];
 		auto reloc = relocs_.find(word);
 
-		if (!known.count(r))
+		if (!known.count(r) && !is_kernel(r))
 			return text("unknown register %05x", r);
 		if (dummies_ && r != kDummy)
 			return "draw without three dummy writes after it";
@@ -144,6 +206,11 @@ std::string Checker::load_state(size_t at)
 			semaphore_ = value;
 		}
 		state_[r] = value;
+		if (r == VIVS_DE_VR_CONFIG) {
+			std::string error = filter(value);
+			if (!error.empty())
+				return error;
+		}
 	}
 	return "";
 }
@@ -157,9 +224,9 @@ std::string Checker::needs(const std::set<uint32_t> &regs) const
 }
 
 // A blit reads a rectangle of the target rectangle's size, starting at the origin
-std::string Checker::source(unsigned count, uint32_t width, uint32_t height)
+std::string Checker::source(unsigned count, const Rect &target)
 {
-	const Reloc &buffer = bound_[VIVS_DE_SRC_ADDRESS];
+	const uint32_t width = target.right - target.left, height = target.bottom - target.top;
 	uint32_t config = reg(VIVS_DE_SRC_CONFIG), stride = reg(VIVS_DE_SRC_STRIDE);
 	uint32_t bytes = format_bytes(config >> 24 & 0x1f);
 	uint32_t w = reg(VIVS_DE_SRC_ROTATION_CONFIG), h = reg(VIVS_DE_SRC_ROTATION_HEIGHT);
@@ -175,7 +242,8 @@ std::string Checker::source(unsigned count, uint32_t width, uint32_t height)
 	if (!w || !h || w > 0xffff || h > 0xffff || stride % 16 || stride > 0x3ffff ||
 	    (uint64_t)w * bytes > stride)
 		return "bad source size";
-	if (buffer.offset + (uint64_t)(h - 1) * stride + w * bytes > sizes_.at(buffer.handle))
+	if (bound_[VIVS_DE_SRC_ADDRESS].offset + (uint64_t)(h - 1) * stride + w * bytes >
+	    sizes_.at(bound_[VIVS_DE_SRC_ADDRESS].handle))
 		return "source outside the buffer";
 	if (count > 1 && !brush)
 		return "several rectangles would read the same source";
@@ -183,7 +251,166 @@ std::string Checker::source(unsigned count, uint32_t width, uint32_t height)
 		std::swap(w, h);
 	if (x + width > w || y + height > h)
 		return text("reads %ux%u at %u,%u of %ux%u", width, height, x, y, w, h);
-	return brush ? needs(needed_by_brush) : "";
+	if (brush)
+		return needs(needed_by_brush);
+	Rect r = {x, y, x + width, y + height};
+	if (angle)	// back to the buffer: right is up, down is right
+		r = {y, w - (x + width), y + height, w - x};
+	return access(VIVS_DE_SRC_ADDRESS, stride, bytes, r);
+}
+
+// Records that a command touches a rectangle, given in units of `bytes`
+std::string Checker::access(uint32_t address, uint32_t stride, uint32_t bytes, const Rect &r)
+{
+	const Reloc &b = bound_[address];
+	const bool write = address == VIVS_DE_DEST_ADDRESS;
+	Access a = {b.handle, b.offset, stride, (uint64_t)r.left * bytes,
+		    (uint64_t)r.right * bytes, r.top, r.bottom, write, command_};
+
+	if (a.right > stride)
+		return "rectangle wider than the pitch";
+	if (a.end() > sizes_.at(b.handle))
+		return write ? "rectangle outside the buffer" : "source outside the buffer";
+	for (const Access &u : unflushed_) {
+		if (a.shares_line(u))
+			return "reads and writes the same cache line";
+		if (a.conflicts(u))
+			return write ? "draws over something that was not flushed"
+				     : "reads something that was not flushed";
+	}
+	unflushed_.push_back(a);
+	return "";
+}
+
+std::string Checker::target(const Rect &r)
+{
+	uint32_t bytes = format_bytes(reg(VIVS_DE_DEST_CONFIG) & 0x1f);
+	uint32_t stride = reg(VIVS_DE_DEST_STRIDE);
+	uint32_t clip0 = reg(VIVS_DE_CLIP_TOP_LEFT), clip1 = reg(VIVS_DE_CLIP_BOTTOM_RIGHT);
+
+	command_++;
+	if (!bound_[VIVS_DE_DEST_ADDRESS].write)
+		return "target buffer not marked as written";
+	if (!bytes)
+		return "unknown target format";
+	if (reg(VIVS_DE_DEST_ROTATION_CONFIG))
+		return "rotated target";
+	if (!stride || stride % 16 || stride > 0x3ffff)
+		return "bad target pitch";
+	if (r.empty())
+		return "empty rectangle";
+	if (r.left < (clip0 & 0xffff) || r.top < clip0 >> 16 || r.right > (clip1 & 0xffff) ||
+	    r.bottom > clip1 >> 16)
+		return "rectangle outside the clip";
+	return access(VIVS_DE_DEST_ADDRESS, stride, bytes, r);
+}
+
+std::string Checker::kernel() const
+{
+	for (uint32_t row = 0; row < 17; row++) {
+		int sum = 0;
+		for (uint32_t i = row * 9; i < row * 9 + 9; i++) {
+			auto word = state_.find(VIVS_DE_FILTER_KERNEL(i / 2));
+			if (word == state_.end())
+				return "filter kernel was not set";
+			sum += (int16_t)(word->second >> (i % 2 * 16));
+		}
+		if (sum != 1 << 14)
+			return text("filter kernel row %u adds up to %d", row, sum);
+	}
+	return "";
+}
+
+// Writing VR_CONFIG runs the filter engine
+std::string Checker::filter(uint32_t start)
+{
+	if (!state_.count(VIVS_GL_PIPE_SELECT) || reg(VIVS_GL_PIPE_SELECT) != 1)
+		return "draw without selecting the 2D pipe";
+	std::string error = needs(needed_by_blit);
+	if (error.empty())
+		error = needs(needed_by_filter);
+	if (error.empty())
+		error = kernel();
+	if (!error.empty())
+		return error;
+
+	const bool vertical = start == VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT;
+	const uint32_t command = reg(VIVS_DE_DEST_CONFIG) & VIVS_DE_DEST_CONFIG_COMMAND__MASK;
+	if (start > 1 || command != (vertical ? VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT
+					      : VIVS_DE_DEST_CONFIG_COMMAND_HOR_FILTER_BLT))
+		return "filter and target command do not match";
+	if (reg(VIVS_DE_ROT_ANGLE) || reg(VIVS_DE_CONFIG) || reg(VIVS_DE_ALPHA_CONTROL))
+		return "the filter cannot rotate, mirror or blend";
+
+	const uint32_t i0 = reg(VIVS_DE_VR_SOURCE_IMAGE_LOW);
+	const uint32_t i1 = reg(VIVS_DE_VR_SOURCE_IMAGE_HIGH);
+	const uint32_t w0 = reg(VIVS_DE_VR_TARGET_WINDOW_LOW);
+	const uint32_t w1 = reg(VIVS_DE_VR_TARGET_WINDOW_HIGH);
+	const Rect image = {i0 & 0xffff, i0 >> 16, i1 & 0xffff, i1 >> 16};
+	const Rect window = {w0 & 0xffff, w0 >> 16, w1 & 0xffff, w1 >> 16};
+	const uint32_t step_x = reg(VIVS_DE_STRETCH_FACTOR_LOW);
+	const uint32_t step_y = reg(VIVS_DE_STRETCH_FACTOR_HIGH);
+
+	error = target(window);
+	if (!error.empty())
+		return error;
+	if (image.empty())
+		return "empty source image";
+	if ((vertical ? step_x : step_y) != 1 << 16)
+		return "scales along the wrong axis";
+	if (!(vertical ? step_y : step_x) || (vertical ? step_y : step_x) > 4 << 16)
+		return "bad scale";
+
+	// every sample must be inside the image, give or take the rounding of the step
+	auto inside = [](uint32_t origin, uint32_t step, uint32_t n, uint32_t low,
+			 uint32_t high) {
+		uint64_t last = origin + (uint64_t)step * (n - 1);
+		return origin >= low << 16 && last <= ((uint64_t)high << 16) + n;
+	};
+	if (!inside(reg(VIVS_DE_VR_SOURCE_ORIGIN_LOW), step_x, window.right - window.left,
+		    image.left, image.right) ||
+	    !inside(reg(VIVS_DE_VR_SOURCE_ORIGIN_HIGH), step_y, window.bottom - window.top,
+		    image.top, image.bottom))
+		return "samples outside the source image";
+
+	// Half the size, rounded outwards
+	const Rect half = {image.left / 2, image.top / 2, (image.right + 1) / 2,
+			   (image.bottom + 1) / 2};
+	const Rect pairs = {image.left / 2, image.top, (image.right + 1) / 2, image.bottom};
+	const uint32_t stride = reg(VIVS_DE_SRC_STRIDE), u = reg(VIVS_DE_UPLANE_STRIDE);
+	const uint32_t v = reg(VIVS_DE_VPLANE_STRIDE);
+	const uint32_t format = reg(VIVS_DE_SRC_CONFIG) >> 24 & 0x1f;
+	if (stride % 16)
+		return "bad source size";
+	// the engine derives the chroma pitch from the first plane
+	if ((format == DE_FORMAT_NV12 && u != stride) ||
+	    (format == DE_FORMAT_YV12 && (u != stride / 2 || v != stride / 2)))
+		return "bad chroma pitch";
+	switch (format) {
+	case DE_FORMAT_YUY2:
+	case DE_FORMAT_UYVY:
+		error = access(VIVS_DE_SRC_ADDRESS, stride, 4, pairs);
+		break;
+	case DE_FORMAT_NV12:
+		error = access(VIVS_DE_SRC_ADDRESS, stride, 1, image);
+		if (error.empty())
+			error = access(VIVS_DE_UPLANE_ADDRESS, u, 2, half);
+		break;
+	case DE_FORMAT_YV12:
+		error = access(VIVS_DE_SRC_ADDRESS, stride, 1, image);
+		if (error.empty())
+			error = access(VIVS_DE_UPLANE_ADDRESS, u, 1, half);
+		if (error.empty())
+			error = access(VIVS_DE_VPLANE_ADDRESS, v, 1, half);
+		break;
+	default:
+		if (!format_bytes(format))
+			return "bad source format";
+		error = access(VIVS_DE_SRC_ADDRESS, stride, format_bytes(format), image);
+	}
+	dirty_ = true;
+	flushing_ = false;
+	return error;
 }
 
 std::string Checker::draw(size_t at, unsigned count)
@@ -197,49 +424,21 @@ std::string Checker::draw(size_t at, unsigned count)
 	uint32_t command = reg(VIVS_DE_DEST_CONFIG) & VIVS_DE_DEST_CONFIG_COMMAND__MASK;
 	bool blit = command == VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT;
 	if (!blit && command != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
-		return "command not supported by this checker yet";
+		return "not a draw command";
 	std::string error = needs(blit ? needed_by_blit : needed_by_clear);
 	if (!error.empty())
 		return error;
 
-	const Reloc &target = bound_[VIVS_DE_DEST_ADDRESS];
-	uint32_t bytes = format_bytes(reg(VIVS_DE_DEST_CONFIG) & 0x1f);
-	uint32_t stride = reg(VIVS_DE_DEST_STRIDE);
-	uint32_t clip0 = reg(VIVS_DE_CLIP_TOP_LEFT), clip1 = reg(VIVS_DE_CLIP_BOTTOM_RIGHT);
-	if (!target.write)
-		return "target buffer not marked as written";
-	if (!bytes)
-		return "unknown target format";
-	if (reg(VIVS_DE_DEST_ROTATION_CONFIG))
-		return "rotated target";
-	if (!stride || stride % 16 || stride > 0x3ffff)
-		return "bad target pitch";
-
 	for (unsigned i = 0; i < count; i++) {
 		uint32_t a = s_.words[at + 2 + i * 2], b = s_.words[at + 3 + i * 2];
-		uint32_t left = a & 0xffff, top = a >> 16, right = b & 0xffff, bottom = b >> 16;
+		Rect r = {a & 0xffff, a >> 16, b & 0xffff, b >> 16};
 
-		if (left >= right || top >= bottom)
-			return "empty rectangle";
-		if (left < (clip0 & 0xffff) || top < clip0 >> 16 || right > (clip1 & 0xffff) ||
-		    bottom > clip1 >> 16)
-			return "rectangle outside the clip";
-		if ((uint64_t)right * bytes > stride)
-			return "rectangle wider than the pitch";
-		uint64_t end = target.offset + (uint64_t)(bottom - 1) * stride + right * bytes;
-		if (end > sizes_.at(target.handle))
-			return "rectangle outside the buffer";
-		if (blit)
-			error = source(count, right - left, bottom - top);
+		error = target(r);
+		if (error.empty() && blit)
+			error = source(count, r);
 		if (!error.empty())
 			return error;
-		etnablit_rect r = {(int)left, (int)top, (int)right, (int)bottom};
-		for (const etnablit_rect &u : unflushed_)
-			if (r.left < u.right && u.left < r.right && r.top < u.bottom &&
-			    u.top < r.bottom)
-				return "draws over something that was not flushed";
-		unflushed_.push_back(r);
-		drawn.push_back(r);
+		drawn.push_back({(int)r.left, (int)r.top, (int)r.right, (int)r.bottom});
 	}
 	dummies_ = 3;
 	dirty_ = true;

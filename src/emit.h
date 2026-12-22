@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "etnablit.h"
+#include "plan.h"
+#include "scale.h"
 #include "stream.h"
 
 namespace eb2d {
@@ -23,8 +25,22 @@ void emit_fill(Stream &s, const Target &t, const etnablit_rect *rects, size_t co
 void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
 		const etnablit_rect *rects, size_t count);
 
-// The jobs for a whole frame, to be submitted in order. handles: one per layer.
-std::vector<Stream> emit_frame(const etnablit_frame &frame, uint32_t target_handle,
-			       const uint32_t *handles);
+// Fills scratch memory with the image described by the scaling. handle: of the
+// layer's buffer.
+void emit_scaling(Stream &s, const Scaling &scaling, const etnablit_layer &l,
+		  uint32_t handle, uint32_t scratch);
+
+// GEM handles of everything a frame uses
+struct Handles {
+	uint32_t target;
+	const uint32_t *layers;	// one per layer; ignored for solid colours
+	uint32_t scratch;	// at least scratch_size() bytes; ignored if that is 0
+};
+
+size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps);
+
+// The jobs for a whole frame, to be submitted in order.
+std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<Step> &steps,
+			       const Handles &handles);
 
 } // namespace eb2d

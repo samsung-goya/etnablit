@@ -178,6 +178,8 @@ static void limits()
 	expect("pitch", ETNABLIT_BAD_PITCH, [&](auto &) { b.pitch[0] = 72; });
 	expect("short pitch", ETNABLIT_BAD_PITCH, [&](auto &) { b.pitch[0] = 48; });
 	expect("chroma pitch", ETNABLIT_BAD_PITCH, [&](auto &) { b.pitch[1] = 0; });
+	expect("chroma pitch not from luma", ETNABLIT_BAD_PITCH,
+	       [&](auto &) { b.pitch[1] += 16; });
 	expect("offset", ETNABLIT_BAD_PITCH, [&](auto &) { b.offset[0] = 4; });
 	expect("4x smaller", ETNABLIT_OK, [](auto &l) { l.dst = {0, 0, 16, 16}; });
 	expect("over 4x smaller", ETNABLIT_BAD_SCALE, [](auto &l) { l.dst = {0, 0, 15, 64}; });

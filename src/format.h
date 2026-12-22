@@ -10,7 +10,7 @@ namespace eb2d {
 
 constexpr uint32_t kMaxSize = 8192;
 constexpr uint32_t kPitchAlign = 16;
-constexpr uint32_t kChromaPitchAlign = 8;
+constexpr uint32_t kChromaAlign = 8;	// of the plane offset
 constexpr uint32_t kMaxPitch = 0x3fff0;
 
 struct Format {
@@ -31,5 +31,7 @@ const Format *find_format(uint32_t fourcc);
 // ETNABLIT_OK or the reason why the engine cannot read this buffer
 etnablit_verdict check_buffer(const etnablit_buffer &b);
 bool check_target(const etnablit_buffer &b);
+// Offset of the first byte after the image. The buffer must have passed check_buffer().
+uint64_t buffer_end(const etnablit_buffer &b);
 
 } // namespace eb2d

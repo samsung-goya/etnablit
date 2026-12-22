@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Runs on the tablet. Usage: test_gpu [seconds per stress test]
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "check.h"
 #include "device.h"
 #include "etnablit.h"
+#include "plan.h"
 #include "random_frame.h"
 #include "reference.h"
 
@@ -237,11 +239,20 @@ static void bad_arguments()
 	CHECK(etnablit_can_compose(eb, &f, nullptr), "the description alone looks fine");
 	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "past the end of a layer");
 	b = im.b;
-	l.dst.right = 32;
+	l.dst.right = 15;	// more than 4 to 1
 	enum etnablit_verdict v = ETNABLIT_OK;
 	CHECK(!etnablit_can_compose(eb, &f, &v) && v == ETNABLIT_BAD_SCALE, "scaling: %d", v);
 	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "scaling");
 	l.dst = ok;
+	// the last chroma plane is cut off
+	etnablit_buffer yuv;
+	size_t yuv_size = lay_out(yuv, 64, 64, DRM_FORMAT_YUV420);
+	Image small(yuv, yuv_size);
+	small.b.offset[2] += 16384;
+	l.buffer = &small.b;
+	CHECK(etnablit_can_compose(eb, &f, nullptr), "the description alone looks fine");
+	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "past the end of a chroma plane");
+	l.buffer = &b;
 	l.acquire_fence = im.b.fd[0];	// not a fence
 	CHECK(etnablit_compose(eb, &f, nullptr) < 0, "a bad fence must be an error");
 	std::vector<etnablit_layer> many(ETNABLIT_MAX_LAYERS + 1, l);
@@ -257,6 +268,7 @@ struct Difference {
 	int x = 0, y = 0;	// of the first wrong pixel
 	uint32_t got = 0, want = 0;
 	int count = 0;		// pixels beyond the tolerance
+	double mean = 0;	// signed, over all colour channels
 };
 
 // An error of one can change a 4 bit channel by a whole step, which is 17
@@ -288,10 +300,12 @@ static Difference compare(const Image &im, const std::vector<uint8_t> &want, int
 			int alpha = abs(a.a - b.a);
 			d.color = std::max(d.color, c);
 			d.alpha = std::max(d.alpha, alpha);
+			d.mean += a.r - b.r + a.g - b.g + a.b - b.b;
 			if ((c > color_tolerance || alpha > alpha_tolerance) && !d.count++)
 				d.x = x, d.y = y, d.got = v, d.want = w;
 		}
 	allocator.cpu_end(im.handle);
+	d.mean /= 3.0 * im.b.width * im.b.height;
 	return d;
 }
 
@@ -404,17 +418,18 @@ static void layer_blending()
 	etnablit_close(eb);
 }
 
-static void random_layers(double seconds)
+static void random_layers(double seconds, bool filtered)
 {
 	etnablit *eb = open_or_die();
 	int n = 0, color = 0, alpha = 0;
 	for (double end = now() + seconds; now() < end; n++) {
 		FrameOptions o;
-		o.scaling = o.yuv = false;
+		o.scaling = o.yuv = filtered;
 		o.max_layers = n % 10 ? 6 : ETNABLIT_MAX_LAYERS;
 		RandomFrame r(o, 160, 100);
 		std::vector<std::unique_ptr<Image>> images;
 		std::vector<Image *> list;
+		const bool deep = bytes_per_pixel(r.target.format) == 4;
 		int inexact = 0, blended = 0;
 
 		for (size_t i = 0; i < r.layers.size(); i++) {
@@ -427,17 +442,115 @@ static void random_layers(double seconds)
 			}
 			list.push_back(images[i].get());
 			blended += l.alpha != 255 || l.blend != ETNABLIT_BLEND_NONE;
-			inexact += l.alpha != 255 && l.blend != ETNABLIT_BLEND_NONE;
+			// With few bits, an error of one step can become two when another
+			// layer is blended on top: 24 and 33 are neighbours in 5 bits, and
+			// a little less of each, 23 and 32, are not.
+			if ((l.alpha != 255 && l.blend != ETNABLIT_BLEND_NONE) ||
+			    (!deep && inexact && !is_opaque(l)))
+				inexact++;
 		}
-		Difference d = run(eb, r.frame, list, inexact, 2 * blended);
+		// On noise, 1/64 of a pixel makes a difference of 4 in each direction.
+		// Rounding and YUV conversion add up to 4 more.
+		int filter = filtered ? 16 : 0;
+		Difference d = run(eb, r.frame, list, inexact + filter, 2 * blended + filter);
 		CHECK_SAME(d, "frame %d: %zu layers on %s %ux%u", n, r.layers.size(),
 			   name(r.target.format), r.target.width, r.target.height);
-		if (bytes_per_pixel(r.target.format) == 4) {
+		if (deep) {
 			color = std::max(color, d.color);
 			alpha = std::max(alpha, d.alpha);
 		}
 	}
 	printf("  %d frames, largest error with 8 bit colour: %d, alpha %d\n", n, color, alpha);
+	etnablit_close(eb);
+}
+
+// One layer that fills a target of w x h
+static Difference scaled(etnablit *eb, Image &source, etnablit_layer l, int w, int h,
+			 int color_tolerance)
+{
+	etnablit_buffer t;
+	lay_out(t, w, h, DRM_FORMAT_ARGB8888);
+	l.buffer = &source.b;
+	l.dst = {0, 0, w, h};
+	l.alpha = 255;
+	l.acquire_fence = -1;
+	etnablit_frame f = {&t, 0, &l, 1};
+	return run(eb, f, {&source}, color_tolerance, color_tolerance);
+}
+
+static void yuv_formats()
+{
+	etnablit *eb = open_or_die();
+	int worst = 0;
+	for (uint32_t format : kYuvFormats)
+		for (int matrix = 0; matrix < 2; matrix++) {
+			Image source(67, 41, format);
+			source.randomize();
+			etnablit_layer l = {};
+			l.crop = {0, 0, 67, 41};
+			l.yuv = (etnablit_yuv)matrix;
+			Difference d = scaled(eb, source, l, 67, 41, 2);
+			CHECK_SAME(d, "%s matrix %d", name(format), matrix);
+			worst = std::max(worst, d.color);
+		}
+	printf("  largest error: %d\n", worst);
+
+	// copying converts as well
+	Image source(67, 41, DRM_FORMAT_NV21), target(67, 41, DRM_FORMAT_RGB565);
+	source.randomize();
+	CHECK(!etnablit_copy(eb, &target.b, 0, 0, &source.b, nullptr, nullptr), "copy");
+	etnablit_layer l = {};
+	l.buffer = &source.b;
+	l.crop = {0, 0, 67, 41};
+	l.dst = {0, 0, 67, 41};
+	l.alpha = 255;
+	etnablit_frame f = {&target.b, 0, &l, 1};
+	std::vector<uint8_t> want(target.size);
+	allocator.cpu_begin(source.handle, false);
+	Planes planes = source.planes();
+	ref_render(f, &planes, {{want.data()}});
+	allocator.cpu_end(source.handle);
+	Difference d = compare(target, want, 2, 0);
+	CHECK_SAME(d, "copy from YUV");
+	etnablit_close(eb);
+}
+
+static void scaling()
+{
+	etnablit *eb = open_or_die();
+	const struct {
+		float left, top, right, bottom;
+		int w, h;
+	} cases[] = {
+		{0, 0, 64, 40, 128, 40},   {0, 0, 64, 40, 64, 80},   {0, 0, 64, 40, 128, 80},
+		{0, 0, 64, 40, 32, 20},	   {0, 0, 64, 40, 16, 10},   {0, 0, 64, 40, 99, 13},
+		{3.25, 2.5, 35.25, 22.5, 32, 20}, {7, 5, 8, 6, 50, 30}, {0, 0, 64, 40, 700, 500},
+		{10.5, 3, 60.75, 39, 77, 36},
+	};
+	for (uint32_t format : {DRM_FORMAT_ARGB8888, DRM_FORMAT_RGB565, DRM_FORMAT_NV12})
+		for (auto &c : cases) {
+			Image source(64, 40, format);
+			source.randomize();
+			etnablit_layer l = {};
+			l.crop = {c.left, c.top, c.right, c.bottom};
+			Difference d = scaled(eb, source, l, c.w, c.h, 12);
+			printf("  %s %gx%g to %dx%d: largest error %d, mean %.2f\n", name(format),
+			       c.right - c.left, c.bottom - c.top, c.w, c.h, d.color, d.mean);
+			CHECK_SAME(d, "%s to %dx%d", name(format), c.w, c.h);
+			CHECK(fabs(d.mean) < 1.5, "mean error %.2f", d.mean);
+		}
+
+	// Small steps must not add up to an error at the far end
+	etnablit_layer l = {};
+	Image wide(301, 9, DRM_FORMAT_ARGB8888), tall(9, 301, DRM_FORMAT_ARGB8888);
+	wide.randomize();
+	tall.randomize();
+	l.crop = {0, 0, 301, 9};
+	Difference d = scaled(eb, wide, l, 2000, 11, 16);
+	CHECK_SAME(d, "wide");
+	l.crop = {0, 0, 9, 301};
+	d = scaled(eb, tall, l, 11, 2000, 16);
+	CHECK_SAME(d, "tall");
 	etnablit_close(eb);
 }
 
@@ -533,6 +646,34 @@ static void full_screen()
 	etnablit_close(eb);
 }
 
+// A 720p video that fills the screen, under two bars
+static void video()
+{
+	etnablit *eb = open_or_die();
+	Screen s;
+	Image frame(1280, 720, DRM_FORMAT_NV12), target(1024, 600, DRM_FORMAT_XRGB8888);
+	frame.randomize();
+	s.layers[1].buffer = &frame.b;
+	s.layers[1].crop = {0, 0, 1280, 720};
+	s.layers[1].dst = {0, 0, 1024, 600};
+	s.list[1] = &frame;
+	s.frame.layers = &s.layers[1];
+	s.frame.num_layers = 3;
+	s.list.erase(s.list.begin());
+	s.list.resize(3);
+	Difference d = run(eb, s.frame, s.list, 14, 255);
+	CHECK_SAME(d, "video");
+
+	s.frame.target = &target.b;
+	const int n = 50;
+	double start = now();
+	for (int i = 0; i < n; i++)
+		CHECK(!etnablit_compose(eb, &s.frame, nullptr), "compose");
+	printf("  1280x720 NV12 to 1024x600 and two bars: %.2f ms per frame\n",
+	       (now() - start) * 1000 / n);
+	etnablit_close(eb);
+}
+
 // Two contexts hand buffers to each other without waiting on the CPU
 static void fences()
 {
@@ -587,12 +728,20 @@ int main(int argc, char **argv)
 	layer_transforms();
 	puts("layer_blending");
 	layer_blending();
+	puts("yuv_formats");
+	yuv_formats();
+	puts("scaling");
+	scaling();
 	puts("random_layers");
-	random_layers(seconds);
+	random_layers(seconds, false);
+	puts("random_filtered_layers");
+	random_layers(seconds, true);
 	puts("copies");
 	copies(seconds);
 	puts("full_screen");
 	full_screen();
+	puts("video");
+	video();
 	puts("fences");
 	fences();
 	puts("contexts_are_separate");

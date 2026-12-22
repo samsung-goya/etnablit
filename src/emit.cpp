@@ -2,9 +2,9 @@
 #include "emit.h"
 
 #include <algorithm>
+#include <iterator>
 
 #include "format.h"
-#include "plan.h"
 
 namespace eb2d {
 
@@ -203,30 +203,109 @@ void emit_layer(Stream &s, const Target &t, const etnablit_layer &l, uint32_t ha
 	}
 }
 
-std::vector<Stream> emit_frame(const etnablit_frame &frame, uint32_t target_handle,
-			       const uint32_t *handles)
+static void emit_pass(Stream &s, const Pass &p, uint32_t from, uint32_t to, uint32_t color)
 {
-	const Target t = {frame.target, target_handle};
+	const Format *f = find_format(p.from.format);
+	int16_t kernel[kFilterRows][kFilterTaps];
+	uint32_t words[(kFilterRows * kFilterTaps + 1) / 2] = {};
+
+	filter_kernel(p.step, kernel);
+	for (int i = 0; i < kFilterRows * kFilterTaps; i++)
+		words[i / 2] |= (uint32_t)(uint16_t)kernel[i / kFilterTaps][i % kFilterTaps]
+				<< (i % 2 * 16);
+	s.states(VIVS_DE_FILTER_KERNEL(0), words, std::size(words));
+
+	set_source(s, p.from, from);
+	// Formats with fewer planes ignore these, but no address may be left unset
+	const int u = f->planes > 1 ? 1 : 0, v = f->planes > 2 ? 2 : u;
+	s.address(VIVS_DE_UPLANE_ADDRESS, from, p.from.offset[u], false);
+	s.state(VIVS_DE_UPLANE_STRIDE, p.from.pitch[u]);
+	s.address(VIVS_DE_VPLANE_ADDRESS, from, p.from.offset[v], false);
+	s.state(VIVS_DE_VPLANE_STRIDE, p.from.pitch[v]);
+
+	const Target t = {&p.to, to};
+	set_blit(s, t, {}, 0xcc, 0);
+	set_target(s, t, p.vertical ? VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT
+				    : VIVS_DE_DEST_CONFIG_COMMAND_HOR_FILTER_BLT);
+	s.state(VIVS_DE_PE_CONTROL, color);
+
+	const uint32_t one = 1 << 16;
+	s.states(VIVS_DE_STRETCH_FACTOR_LOW, {p.vertical ? one : p.step,
+					      p.vertical ? p.step : one});
+	s.states(VIVS_DE_VR_SOURCE_IMAGE_LOW,
+		 {(uint32_t)(p.bounds.left | p.bounds.top << 16),
+		  (uint32_t)(p.bounds.right | p.bounds.bottom << 16)});
+	s.states(VIVS_DE_VR_SOURCE_ORIGIN_LOW, {p.x, p.y});
+	s.states(VIVS_DE_VR_TARGET_WINDOW_LOW, {0, p.to.width | p.to.height << 16});
+	// this starts it
+	s.state(VIVS_DE_VR_CONFIG, p.vertical ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT
+					      : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+}
+
+void emit_scaling(Stream &s, const Scaling &scaling, const etnablit_layer &l,
+		  uint32_t handle, uint32_t scratch)
+{
+	// Only the first pass sees YUV; its output is RGB
+	uint32_t color = l.yuv == ETNABLIT_BT709_LIMITED ? VIVS_DE_PE_CONTROL_YUV_709
+							 : VIVS_DE_PE_CONTROL_YUV_601;
+	if (find_format(l.buffer->format)->swap_uv)
+		color |= VIVS_DE_PE_CONTROL_UV_SWIZZLE_VU;
+
+	for (const Pass &p : scaling.passes) {
+		// Wait for the last pass, or for an earlier layer still using the scratch
+		s.flush();
+		emit_pass(s, p, handle, scratch, color);
+		handle = scratch;
+		color = 0;
+	}
+	s.flush();
+}
+
+size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps)
+{
+	size_t size = 0;
+
+	for (const Step &step : steps)
+		if (step.layer >= 0 && needs_filter(frame.layers[step.layer]))
+			size = std::max(size, plan_scaling(frame.layers[step.layer],
+							   step.rects).scratch);
+	return size;
+}
+
+std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<Step> &steps,
+			       const Handles &handles)
+{
+	const Target t = {frame.target, handles.target};
 	std::vector<Stream> jobs(1);
 
 	jobs.back().begin();
-	for (const Step &step : make_plan(frame)) {
+	for (const Step &step : steps) {
 		if (jobs.back().words.size() > kJobWords) {
 			jobs.back().end();
 			jobs.emplace_back();
 			jobs.back().begin();
 		}
 		Stream &s = jobs.back();
+		const etnablit_rect *rects = step.rects.data();
+		const size_t count = step.rects.size();
+
 		if (step.layer < 0) {
-			emit_fill(s, t, step.rects.data(), step.rects.size(), frame.background);
+			emit_fill(s, t, rects, count, frame.background);
+			continue;
+		}
+		const etnablit_layer &l = frame.layers[step.layer];
+		if (needs_filter(l)) {
+			Scaling scaling = plan_scaling(l, step.rects);
+			emit_scaling(s, scaling, l, handles.layers[step.layer], handles.scratch);
+			scaling.result.buffer = &scaling.passes.back().to;
+			emit_layer(s, t, scaling.result, handles.scratch, rects, count);
 			continue;
 		}
 		// Blending reads the target, and does not wait for earlier draws by itself.
 		// Opaque layers need no flush: the plan never lets them cover anything drawn.
-		if (!is_opaque(frame.layers[step.layer]))
+		if (!is_opaque(l))
 			s.flush();
-		emit_layer(s, t, frame.layers[step.layer], handles[step.layer],
-			   step.rects.data(), step.rects.size());
+		emit_layer(s, t, l, handles.layers[step.layer], rects, count);
 	}
 	jobs.back().end();
 	return jobs;

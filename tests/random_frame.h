@@ -41,8 +41,8 @@ inline size_t lay_out(etnablit_buffer &b, uint32_t w, uint32_t h, uint32_t forma
 	b.pitch[0] = up(w * (nv || planar ? 1 : packed || !wide ? 2 : 4)) + extra * 16;
 	size_t size = b.pitch[0] * h;
 	for (int i = 1; i <= (nv ? 1 : planar ? 2 : 0); i++) {
-		b.pitch[i] = up((w + 1) / 2 * (nv ? 2 : 1));
-		b.offset[i] = size = up(size);
+		b.pitch[i] = b.pitch[0] / (nv ? 1 : 2);
+		b.offset[i] = size = ((size + 7) & ~(size_t)7) + extra * 8;
 		size += b.pitch[i] * ((h + 1) / 2);
 	}
 	return size;

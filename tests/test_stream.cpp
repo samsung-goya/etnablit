@@ -13,7 +13,7 @@ static void checker_finds_mistakes()
 {
 	etnablit_buffer b;
 	size_t size = lay_out(b, 64, 32, DRM_FORMAT_ARGB8888);
-	const std::map<uint32_t, size_t> memory = {{7, size}};
+	const std::map<uint32_t, size_t> memory = {{7, size}, {9, size}};
 	const etnablit_rect all = {0, 0, 64, 32};
 	const Target t = {&b, 7};
 
@@ -127,7 +127,7 @@ static void checker_finds_mistakes()
 	l.alpha = 255;
 	auto blit = [&](Stream &s, uint32_t angle) {
 		s.begin();
-		emit_layer(s, t, l, 7, &all, 1);
+		emit_layer(s, t, l, 9, &all, 1);
 		s.flush();
 		s.state(VIVS_DE_ROT_ANGLE, angle);
 		s.draw_begin(1);
@@ -139,7 +139,8 @@ static void checker_finds_mistakes()
 	refused("reads 64x32 at", [&](Stream &s) { blit(s, DE_ROT_MODE_ROT270); });
 	refused("same source", [&](Stream &s) {
 		s.begin();
-		emit_layer(s, t, l, 7, &all, 1);
+		emit_layer(s, t, l, 9, &all, 1);
+		s.flush();
 		s.draw_begin(2);
 		s.draw_rect(0, 0, 8, 8);
 		s.draw_rect(8, 0, 16, 8);
@@ -149,7 +150,7 @@ static void checker_finds_mistakes()
 	refused("was not flushed", [&](Stream &s) {
 		s.begin();
 		emit_fill(s, t, &all, 1, 0);
-		emit_layer(s, t, l, 7, &all, 1);
+		emit_layer(s, t, l, 9, &all, 1);
 		s.end();
 	});
 	refused("source outside", [&](Stream &s) {
@@ -159,6 +160,56 @@ static void checker_finds_mistakes()
 		blit(s, 0);
 		l.buffer = &b;
 	});
+
+	// Scaled layers. change: edits the job between setting up a pass and starting it
+	etnablit_buffer video, output;
+	const size_t video_size = lay_out(video, 64, 32, DRM_FORMAT_YUV420);
+	const size_t output_size = lay_out(output, 40, 32, DRM_FORMAT_ARGB8888);
+	l.buffer = &video;
+	l.dst = {0, 0, 40, 32};
+	const std::vector<etnablit_rect> whole = {l.dst};
+	auto filter = [&](const char *why, auto change) {
+		const std::map<uint32_t, size_t> m = {{7, video_size}, {8, output_size},
+						     {9, output_size}};
+		Stream s;
+		s.begin();
+		emit_scaling(s, plan_scaling(l, whole), l, 7, 8);
+		change(s);
+		s.state(VIVS_DE_VR_CONFIG, 0);
+		s.end();
+		std::string e = check_stream(s, m);
+		CHECK(*why ? e.find(why) != std::string::npos : e.empty(),
+		      "got \"%s\", expected \"%s\"", e.c_str(), why);
+	};
+	filter("", [](Stream &) {});
+	filter("not flushed", [](Stream &s) { s.state(VIVS_DE_VR_CONFIG, 0); });
+	filter("not flushed", [](Stream &s) {
+		s.state(VIVS_DE_VR_CONFIG, 0);
+		s.address(VIVS_DE_SRC_ADDRESS, 8, 0, false);
+		s.address(VIVS_DE_DEST_ADDRESS, 9, 0, true);
+	});
+	filter("do not match", [](Stream &s) {
+		s.state(VIVS_DE_DEST_CONFIG, DE_FORMAT_A8R8G8B8 |
+						     VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT);
+	});
+	filter("cannot rotate", [](Stream &s) { s.state(VIVS_DE_ROT_ANGLE, 4); });
+	filter("row 0 adds up", [](Stream &s) { s.state(VIVS_DE_FILTER_KERNEL(2), 0); });
+	filter("wrong axis", [](Stream &s) { s.state(VIVS_DE_STRETCH_FACTOR_HIGH, 1 << 15); });
+	filter("bad scale", [](Stream &s) { s.state(VIVS_DE_STRETCH_FACTOR_LOW, 0); });
+	filter("samples outside", [](Stream &s) {
+		s.state(VIVS_DE_VR_SOURCE_ORIGIN_LOW, 2 << 16);
+	});
+	filter("source outside", [&](Stream &s) {
+		s.address(VIVS_DE_VPLANE_ADDRESS, 7, video.offset[2] + 8, false);
+	});
+	filter("source outside", [](Stream &s) {
+		s.state(VIVS_DE_VR_SOURCE_IMAGE_HIGH, 64 | 40 << 16);
+	});
+	filter("outside the clip", [](Stream &s) {
+		s.state(VIVS_DE_VR_TARGET_WINDOW_HIGH, 41 | 32 << 16);
+	});
+	filter("bad chroma pitch", [](Stream &s) { s.state(VIVS_DE_VPLANE_STRIDE, 48); });
+	filter("needs a buffer", [](Stream &s) { s.state(VIVS_DE_UPLANE_ADDRESS, 0); });
 	refused("bad stream size", [&](Stream &s) {
 		good(s);
 		s.words.push_back(0);
@@ -224,7 +275,6 @@ static void random_frames(double seconds)
 	for (double end = now() + seconds; now() < end; n++) {
 		FrameOptions o;
 		o.max_layers = ETNABLIT_MAX_LAYERS;
-		o.scaling = o.yuv = false;
 		RandomFrame r(o, 200, 100);
 		std::map<uint32_t, size_t> memory = {{1000, r.target_size}};
 		std::vector<uint32_t> handles;
@@ -232,7 +282,10 @@ static void random_frames(double seconds)
 			handles.push_back(i);
 			memory[i] = r.sizes[i];
 		}
-		std::vector<Stream> jobs = emit_frame(r.frame, 1000, handles.data());
+		const std::vector<Step> steps = make_plan(r.frame);
+		memory[1001] = scratch_size(r.frame, steps);
+		std::vector<Stream> jobs = emit_frame(r.frame, steps,
+						      {1000, handles.data(), 1001});
 		for (const Stream &s : jobs) {
 			std::string e = check_stream(s, memory);
 			CHECK(e.empty(), "frame %d: %s", n, e.c_str());
@@ -262,7 +315,7 @@ static void random_frames(double seconds)
 			  (float)(l.dst.bottom - l.dst.top)};
 	}
 	etnablit_frame f = {&target, 0, bars.data(), ETNABLIT_MAX_LAYERS};
-	std::vector<Stream> jobs = emit_frame(f, 0, handles.data());
+	std::vector<Stream> jobs = emit_frame(f, make_plan(f), {0, handles.data(), 0});
 	for (const Stream &s : jobs) {
 		std::string e = check_stream(s, memory);
 		CHECK(e.empty(), "bars: %s", e.c_str());
@@ -270,10 +323,31 @@ static void random_frames(double seconds)
 	CHECK(jobs.size() > 1, "the bars fit into one job; make this test harder");
 }
 
+// The engine reads row 32 - r backwards for the second half of a pixel, so the
+// middle row must be the same both ways
+static void kernels()
+{
+	for (uint32_t step = 1; step <= 4 << 16; step += 777) {
+		int16_t k[kFilterRows][kFilterTaps];
+		filter_kernel(step, k);
+		for (int r = 0; r < kFilterRows; r++) {
+			int sum = 0, low = 0;
+			for (int t = 0; t < kFilterTaps; t++)
+				sum += k[r][t], low = std::min<int>(low, k[r][t]);
+			CHECK(sum == kFilterOne && !low, "step %u row %d: sum %d, lowest %d",
+			      step, r, sum, low);
+		}
+		for (int t = 0; t < kFilterTaps; t++)
+			CHECK(k[16][t] == k[16][kFilterTaps - 1 - t], "step %u is lopsided", step);
+		CHECK(step > 1 << 16 || k[16][4] == kFilterOne, "step %u blurs", step);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	double seconds = test_setup(argc, argv);
 	checker_finds_mistakes();
+	kernels();
 	random_fills(seconds);
 	random_frames(seconds);
 	return test_result();

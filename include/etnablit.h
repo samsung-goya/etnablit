@@ -24,7 +24,11 @@ struct etnablit_caps {
 	uint32_t pitch_align;		/* bytes */
 };
 
-/* A dma-buf image. Unused planes are ignored. */
+/*
+ * A dma-buf image. All planes must be in the dma-buf fd[0]. Unused planes are
+ * ignored. The chroma pitch must be the same as the luma pitch for NV12 and NV21,
+ * and half of it for YUV420 and YVU420.
+ */
 struct etnablit_buffer {
 	uint32_t width, height;
 	uint32_t format;		/* DRM_FORMAT_* */
@@ -108,7 +112,7 @@ const struct etnablit_caps *etnablit_get_caps(const struct etnablit *eb);
  * -1. verdicts: receives one entry per layer, or NULL. If only some layers fail,
  * draw those some other way and pass the result back in as one more layer.
  *
- * Not supported yet: scaling and YUV buffers.
+ * Layers can be enlarged by any factor and shrunk to a quarter in each direction.
  */
 bool etnablit_can_compose(struct etnablit *eb, const struct etnablit_frame *frame,
 			  enum etnablit_verdict *verdicts);
@@ -131,7 +135,10 @@ int etnablit_compose(struct etnablit *eb, const struct etnablit_frame *frame,
 int etnablit_fill(struct etnablit *eb, const struct etnablit_buffer *target,
 		  const struct etnablit_rect *rect, uint32_t argb, int *out_fence_fd);
 
-/* Copy a rectangle to x, y in the target. rect: NULL for the whole source. */
+/*
+ * Copy a rectangle to x, y in the target. rect: NULL for the whole source.
+ * YUV sources are read as BT.601 limited range.
+ */
 int etnablit_copy(struct etnablit *eb, const struct etnablit_buffer *target, int32_t x,
 		  int32_t y, const struct etnablit_buffer *source,
 		  const struct etnablit_rect *rect, int *out_fence_fd);

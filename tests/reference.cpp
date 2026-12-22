@@ -101,7 +101,7 @@ static void store(const etnablit_buffer &b, Planes p, int x, int y, Color c)
 	memcpy(pixel(b, p, x, y), &v, bytes_per_pixel(b.format));
 }
 
-// One source pixel before colour conversion: R, G, B, A or Y, U, V, 255
+// R, G, B, A or Y, U, V, 255
 struct Raw {
 	double c[4];
 };
@@ -142,18 +142,22 @@ static int to_byte(double v)
 	return (int)std::lround(std::clamp(v, 0.0, 255.0));
 }
 
-static Color convert(const etnablit_layer &l, const Raw &r)
+// The engine converts each pixel to 8 bit RGB before it filters
+static Raw convert(const etnablit_layer &l, const Raw &r)
 {
 	if (layout(l.buffer->format))
-		return {to_byte(r.c[0]), to_byte(r.c[1]), to_byte(r.c[2]), to_byte(r.c[3])};
+		return r;
 
 	bool bt709 = l.yuv == ETNABLIT_BT709_LIMITED;
 	double kr = bt709 ? 0.2126 : 0.299, kb = bt709 ? 0.0722 : 0.114, kg = 1 - kr - kb;
-	double y = (r.c[0] - 16) * 255 / 219;
-	double u = (r.c[1] - 128) * 255 / 224, v = (r.c[2] - 128) * 255 / 224;
-	return {to_byte(y + 2 * (1 - kr) * v),
-		to_byte(y - 2 * kb * (1 - kb) / kg * u - 2 * kr * (1 - kr) / kg * v),
-		to_byte(y + 2 * (1 - kb) * u), 255};
+	// values outside the limited range are cut off first
+	double y = (std::clamp(r.c[0], 16.0, 235.0) - 16) * 255 / 219;
+	double u = (std::clamp(r.c[1], 16.0, 240.0) - 128) * 255 / 224;
+	double v = (std::clamp(r.c[2], 16.0, 240.0) - 128) * 255 / 224;
+	auto byte = [](double x) { return (double)to_byte(x); };
+	return {{byte(y + 2 * (1 - kr) * v),
+		 byte(y - 2 * kb * (1 - kb) / kg * u - 2 * kr * (1 - kr) / kg * v),
+		 byte(y + 2 * (1 - kb) * u), 255}};
 }
 
 // Weight of source pixel i for a sample at position p: a triangle, which gets
@@ -190,8 +194,8 @@ static Color sample(const etnablit_layer &l, Planes src, double u, double v)
 			if (w < 1e-6)
 				continue;
 			// repeat the edge of the crop
-			Raw r = load_raw(b, src, std::clamp(x, left, right),
-					 std::clamp(y, top, bottom));
+			Raw r = convert(l, load_raw(b, src, std::clamp(x, left, right),
+						    std::clamp(y, top, bottom)));
 			for (int k = 0; k < 4; k++)
 				sum.c[k] += w * r.c[k];
 			total += w;
@@ -199,7 +203,7 @@ static Color sample(const etnablit_layer &l, Planes src, double u, double v)
 	}
 	for (double &k : sum.c)
 		k /= total;
-	return convert(l, sum);
+	return {to_byte(sum.c[0]), to_byte(sum.c[1]), to_byte(sum.c[2]), to_byte(sum.c[3])};
 }
 
 // The rounding of the 2D engine, measured on a GC1000

@@ -8,7 +8,7 @@ public = include_directories('include')
 private = include_directories('src', 'uapi')
 
 lib = library('etnablit', 'src/api.cpp', 'src/device.cpp', 'src/emit.cpp',
-  'src/format.cpp', 'src/plan.cpp',
+  'src/format.cpp', 'src/plan.cpp', 'src/scale.cpp',
   include_directories: [public, private], install: true)
 install_headers('include/etnablit.h')
 
