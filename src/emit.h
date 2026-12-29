@@ -32,6 +32,7 @@ struct Handles {
 	uint32_t scratch;	// at least scratch_size() bytes; ignored if that is 0
 	bool enhance_vr = false;
 	const uint32_t (*layer_planes)[3] = nullptr;	// optional per-plane handles
+	bool fast_scaler = false;
 };
 
 struct PreparedFrame {
@@ -40,7 +41,7 @@ struct PreparedFrame {
 	size_t scratch_size = 0;
 };
 
-PreparedFrame prepare_frame(const etnablit_frame &frame);
+PreparedFrame prepare_frame(const etnablit_frame &frame, bool fast_scaler = false);
 
 size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps);
 

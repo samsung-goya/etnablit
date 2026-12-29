@@ -997,6 +997,56 @@ static void new_features()
 		       (now() - start) * 1000 / n);
 	}
 
+	// 6. Opt-in fast_scale (STRETCH_BLT) correctness + speed on RGB565
+	{
+		Image src(64, 40, DRM_FORMAT_ARGB8888), dst(128, 80, DRM_FORMAT_ARGB8888);
+		allocator.cpu_begin(src.handle, true);
+		for (int y = 0; y < 40; y++)
+			for (int x = 0; x < 64; x++) {
+				uint32_t c = (y < 20) ? (x < 32 ? 0xffff0000u : 0xff00ff00u)
+						      : (x < 32 ? 0xff0000ffu : 0xffffff00u);
+				((uint32_t *)(src.map + y * src.b.pitch[0]))[x] = c;
+			}
+		allocator.cpu_end(src.handle);
+		etnablit_layer l = {};
+		l.buffer = &src.b;
+		l.crop = {0, 0, 64, 40};
+		l.dst = {0, 0, 128, 80};
+		l.alpha = 255;
+		l.acquire_fence = -1;
+		etnablit_frame f = {};
+		f.target = &dst.b;
+		f.layers = &l;
+		f.num_layers = 1;
+		f.fast_scale = true;
+		CHECK(!etnablit_compose(eb, &f, nullptr), "fast_scale compose");
+		allocator.cpu_begin(dst.handle, false);
+		auto px = [&](int x, int y) {
+			return ((uint32_t *)(dst.map + y * dst.b.pitch[0]))[x];
+		};
+		CHECK(px(16, 10) == 0xffff0000u && px(96, 10) == 0xff00ff00u &&
+		      px(16, 60) == 0xff0000ffu && px(96, 60) == 0xffffff00u,
+		      "fast_scale quadrants: %08x %08x %08x %08x",
+		      px(16, 10), px(96, 10), px(16, 60), px(96, 60));
+		allocator.cpu_end(dst.handle);
+
+		Image big(1920, 1080, DRM_FORMAT_RGB565), out(1024, 600, DRM_FORMAT_RGB565);
+		l.buffer = &big.b;
+		l.crop = {0, 0, 1920, 1080};
+		l.dst = {0, 0, 1024, 600};
+		f.target = &out.b;
+		const int n = 40;
+		for (bool fast : {false, true}) {
+			f.fast_scale = fast;
+			double start = now();
+			for (int i = 0; i < n; i++)
+				CHECK(!etnablit_compose(eb, &f, nullptr), "bench fast_scale");
+			printf("  1080p->1024x600 RGB565 (%s): %.2f ms per frame\n",
+			       fast ? "fast_scale STRETCH_BLT" : "9-tap FILTER_BLT",
+			       (now() - start) * 1000 / n);
+		}
+	}
+
 	etnablit_close(eb);
 }
 

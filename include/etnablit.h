@@ -107,6 +107,13 @@ struct etnablit_frame {
 	 */
 	const struct etnablit_rect *damage;
 	uint32_t num_damage;
+	/*
+	 * Opt-in single-pass hardware stretch blit (STRETCH_BLT / FAST_SCALER) for scaled
+	 * non-rotated RGB layers. Uses nearest-neighbor sampling with no scratch buffer
+	 * (~2-4x faster than the separable filter). YUV and rotated layers automatically
+	 * use the filter engine.
+	 */
+	bool fast_scale;
 };
 
 /* Why a layer cannot be composed. */

@@ -299,6 +299,22 @@ static void costs()
 		std::string e = check_stream(s, memory);
 		CHECK(e.empty(), "16x downscale: %s", e.c_str());
 	}
+
+	// Opt-in fast_scale (STRETCH_BLT) uses 0 scratch bytes on RGB layers
+	memory[1] = lay_out(image, 1200, 700, DRM_FORMAT_ARGB8888);
+	l.buffer = &image;
+	l.crop = {0, 0, 1200, 700};
+	l.dst = {0, 0, 1000, 600};
+	f.damage = nullptr;
+	f.num_damage = 0;
+	f.fast_scale = true;
+	prep = prepare_frame(f, true);
+	CHECK(prep.scratch_size == 0, "fast_scale should need 0 scratch, got %zu",
+	      prep.scratch_size);
+	for (const Stream &s : emit_prepared(f, prep, {0, h, 0, true, nullptr, true})) {
+		std::string e = check_stream(s, memory);
+		CHECK(e.empty(), "fast_scale: %s", e.c_str());
+	}
 }
 
 static bool same(const std::vector<etnablit_rect> &a, const std::vector<etnablit_rect> &b)

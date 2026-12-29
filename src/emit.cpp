@@ -2,6 +2,7 @@
 #include "emit.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 
 #include "format.h"
@@ -342,20 +343,74 @@ static void emit_pass(Stream &s, const Target &t, const Pass &p, const uint32_t 
 	}
 }
 
+static bool can_stretch(const etnablit_layer &l, bool fast_scale, bool fast_scaler)
+{
+	if (!fast_scale || !fast_scaler || !l.buffer || l.transform || is_unscaled(l))
+		return false;
+	if (find_format(l.buffer->format)->yuv)
+		return false;
+	if (l.dst.left < 0 || l.dst.top < 0 || l.dst.right > (int32_t)kMaxSize ||
+	    l.dst.bottom > (int32_t)kMaxSize)
+		return false;
+	int32_t cx = (int32_t)std::floor(l.crop.left);
+	int32_t cy = (int32_t)std::floor(l.crop.top);
+	int32_t cw = (int32_t)std::lround(l.crop.right - l.crop.left);
+	int32_t ch = (int32_t)std::lround(l.crop.bottom - l.crop.top);
+	return cx >= 0 && cy >= 0 && cw >= 1 && ch >= 1 &&
+	       (uint32_t)(cx + cw) <= l.buffer->width &&
+	       (uint32_t)(cy + ch) <= l.buffer->height;
+}
+
+static void emit_stretch(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
+			 const Blend &blend, const etnablit_rect *rects, size_t count,
+			 bool dither)
+{
+	const etnablit_buffer &b = *l.buffer;
+	const etnablit_rect &d = l.dst;
+	const int32_t cx = (int32_t)std::floor(l.crop.left);
+	const int32_t cy = (int32_t)std::floor(l.crop.top);
+	const int32_t cw = (int32_t)std::lround(l.crop.right - l.crop.left);
+	const int32_t ch = (int32_t)std::lround(l.crop.bottom - l.crop.top);
+	const uint32_t dw = d.right - d.left, dh = d.bottom - d.top;
+	const uint32_t sx = (uint32_t)std::clamp<uint64_t>(((uint64_t)cw << 16) / dw, 1,
+							   0x7fffffff);
+	const uint32_t sy = (uint32_t)std::clamp<uint64_t>(((uint64_t)ch << 16) / dh, 1,
+							   0x7fffffff);
+
+	set_source(s, b, handle);
+	s.states(VIVS_DE_SRC_ORIGIN,
+		 {VIVS_DE_SRC_ORIGIN_X(cx) | VIVS_DE_SRC_ORIGIN_Y(cy),
+		  VIVS_DE_SRC_SIZE_X(cw) | VIVS_DE_SRC_SIZE_Y(ch)});
+	set_blit(s, t, blend, 0xcc, 0, dither);
+	set_target(s, t, VIVS_DE_DEST_CONFIG_COMMAND_STRETCH_BLT);
+	s.states(VIVS_DE_STRETCH_FACTOR_LOW, {sx, sy});
+
+	for (size_t i = 0; i < count; i++) {
+		const etnablit_rect &r = rects[i];
+		s.states(VIVS_DE_CLIP_TOP_LEFT,
+			 {(uint32_t)(VIVS_DE_CLIP_TOP_LEFT_X(r.left) |
+				     VIVS_DE_CLIP_TOP_LEFT_Y(r.top)),
+			  (uint32_t)(VIVS_DE_CLIP_BOTTOM_RIGHT_X(r.right) |
+				     VIVS_DE_CLIP_BOTTOM_RIGHT_Y(r.bottom))});
+		draw(s, &d, 1);
+	}
+}
+
 static void emit_layer_impl(Stream &s, const Target &t, const etnablit_layer &layer,
 			    const Step &step, const uint32_t layer_handles[3], uint32_t scratch,
-			    const Scaling *pre_scaling, bool enhance_vr, bool dither, bool &dirty,
-			    bool &chroma_dirty)
+			    const Scaling *pre_scaling, bool enhance_vr, bool fast_scale,
+			    bool fast_scaler, bool dither, bool &dirty, bool &chroma_dirty)
 {
 	const bool opaque = is_opaque(layer);
 	const bool alpha = layer.buffer && find_format(layer.buffer->format)->alpha;
+	const bool stretch = can_stretch(layer, fast_scale, fast_scaler);
 	etnablit_layer l = layer;
 	Scaling local_scaling = {};
 	const Scaling *scaling = nullptr;
 	uint32_t cur[3] = {layer_handles[0], layer_handles[1], layer_handles[2]};
 	uint32_t color = 0;
 
-	if (needs_filter(l)) {
+	if (!stretch && needs_filter(l)) {
 		if (pre_scaling) {
 			scaling = pre_scaling;
 		} else {
@@ -397,6 +452,10 @@ static void emit_layer_impl(Stream &s, const Target &t, const etnablit_layer &la
 		if (!l.buffer) {
 			emit_solid(s, t, l, &step.rects[from], count, bare, dither);
 			dirty = true;
+		} else if (stretch) {
+			emit_stretch(s, t, l, cur[0], blend_state(alpha, layer, bare),
+				     &step.rects[from], count, dither);
+			dirty = true;
 		} else if (direct) {
 			emit_pass(s, t, scaling->passes.back(), cur, color,
 				  blend_state(alpha, layer, bare),
@@ -416,7 +475,8 @@ void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const S
 {
 	uint32_t h[3] = {handle, handle, handle};
 	bool dirty = true, chroma_dirty = true;
-	emit_layer_impl(s, t, layer, step, h, scratch, nullptr, false, false, dirty, chroma_dirty);
+	emit_layer_impl(s, t, layer, step, h, scratch, nullptr, false, false, false, false, dirty,
+			chroma_dirty);
 }
 
 // Divides the target's colours by its alpha, in place. The engine is at most 3 off.
@@ -434,14 +494,16 @@ static void emit_straighten(Stream &s, const Target &t, const std::vector<etnabl
 	emit_blits(s, t, l, t.handle, divide, rects.data(), rects.size());
 }
 
-PreparedFrame prepare_frame(const etnablit_frame &frame)
+PreparedFrame prepare_frame(const etnablit_frame &frame, bool fast_scaler)
 {
 	PreparedFrame prep;
 	prep.plan = plan_frame(frame);
 	prep.scalings.resize(prep.plan.steps.size());
 	for (size_t i = 0; i < prep.plan.steps.size(); i++) {
 		const Step &step = prep.plan.steps[i];
-		if (step.layer >= 0 && needs_filter(frame.layers[step.layer])) {
+		if (step.layer >= 0 &&
+		    !can_stretch(frame.layers[step.layer], frame.fast_scale, fast_scaler) &&
+		    needs_filter(frame.layers[step.layer])) {
 			prep.scalings[i] = plan_scaling(frame.layers[step.layer], step.rects,
 							frame.target->format);
 			prep.scratch_size = std::max(prep.scratch_size, prep.scalings[i].scratch);
@@ -501,7 +563,8 @@ static std::vector<Stream> emit_steps(const etnablit_frame &frame, const std::ve
 						    ? &(*scalings)[i]
 						    : nullptr;
 			emit_layer_impl(s, t, frame.layers[step.layer], step, h, handles.scratch,
-					sc, handles.enhance_vr, frame.dither, dirty, chroma_dirty);
+					sc, handles.enhance_vr, frame.fast_scale,
+					handles.fast_scaler, frame.dither, dirty, chroma_dirty);
 		}
 	}
 	if (frame.straight_alpha) {

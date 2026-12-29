@@ -131,7 +131,8 @@ static int draw_prepared(etnablit *eb, const etnablit_frame &f, const PreparedFr
 	if (ret)
 		return ret;
 	const bool enhance_vr = eb->caps.features[1] & chipMinorFeatures0_ENHANCE_VR;
-	Handles handles = {target, nullptr, eb->scratch, enhance_vr, layer_planes};
+	const bool fast_scaler = eb->caps.features[0] & chipFeatures_FAST_SCALER;
+	Handles handles = {target, nullptr, eb->scratch, enhance_vr, layer_planes, fast_scaler};
 	return submit(eb, emit_prepared(f, prep, handles), in_fence, out_fence_fd);
 }
 
@@ -216,8 +217,10 @@ int etnablit_compose(struct etnablit *eb, const struct etnablit_frame *f, int *o
 		fence = merged;
 		own_fence = true;
 	}
-	if (!ret)
-		ret = draw_prepared(eb, *f, prepare_frame(*f), fence, out_fence_fd);
+	if (!ret) {
+		const bool fast_scaler = eb->caps.features[0] & chipFeatures_FAST_SCALER;
+		ret = draw_prepared(eb, *f, prepare_frame(*f, fast_scaler), fence, out_fence_fd);
+	}
 	if (own_fence)
 		close(fence);
 	return ret;

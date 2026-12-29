@@ -440,9 +440,12 @@ std::string Checker::draw(size_t at, unsigned count)
 		return "draw without a target";
 	uint32_t command = reg(VIVS_DE_DEST_CONFIG) & VIVS_DE_DEST_CONFIG_COMMAND__MASK;
 	bool blit = command == VIVS_DE_DEST_CONFIG_COMMAND_BIT_BLT;
-	if (!blit && command != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
+	bool stretch = command == VIVS_DE_DEST_CONFIG_COMMAND_STRETCH_BLT;
+	if (!blit && !stretch && command != VIVS_DE_DEST_CONFIG_COMMAND_CLEAR)
 		return "not a draw command";
-	std::string error = needs(blit ? needed_by_blit : needed_by_clear);
+	std::string error = needs(blit || stretch ? needed_by_blit : needed_by_clear);
+	if (error.empty() && stretch)
+		error = needs({VIVS_DE_STRETCH_FACTOR_LOW, VIVS_DE_STRETCH_FACTOR_HIGH});
 	if (!error.empty())
 		return error;
 
@@ -450,12 +453,32 @@ std::string Checker::draw(size_t at, unsigned count)
 		uint32_t a = s_.words[at + 2 + i * 2], b = s_.words[at + 3 + i * 2];
 		Rect r = {a & 0xffff, a >> 16, b & 0xffff, b >> 16};
 
-		error = target(r);
-		if (error.empty() && blit)
-			error = source(count, r);
-		if (!error.empty())
-			return error;
-		drawn.push_back({(int)r.left, (int)r.top, (int)r.right, (int)r.bottom});
+		if (stretch) {
+			if (reg(VIVS_DE_ROT_ANGLE) || reg(VIVS_DE_CONFIG))
+				return "stretch blit cannot rotate or mirror";
+			if (!reg(VIVS_DE_STRETCH_FACTOR_LOW) || !reg(VIVS_DE_STRETCH_FACTOR_HIGH))
+				return "bad scale";
+			uint32_t c0 = reg(VIVS_DE_CLIP_TOP_LEFT), c1 = reg(VIVS_DE_CLIP_BOTTOM_RIGHT);
+			Rect clipped = {std::max(r.left, c0 & 0xffff), std::max(r.top, c0 >> 16),
+					std::min(r.right, c1 & 0xffff), std::min(r.bottom, c1 >> 16)};
+			error = target(clipped);
+			if (error.empty()) {
+				uint32_t sz = reg(VIVS_DE_SRC_SIZE);
+				Rect sr = {0, 0, sz & 0xffff, sz >> 16};
+				error = source(1, sr);
+			}
+			if (!error.empty())
+				return error;
+			drawn.push_back({(int)clipped.left, (int)clipped.top, (int)clipped.right,
+					 (int)clipped.bottom});
+		} else {
+			error = target(r);
+			if (error.empty() && blit)
+				error = source(count, r);
+			if (!error.empty())
+				return error;
+			drawn.push_back({(int)r.left, (int)r.top, (int)r.right, (int)r.bottom});
+		}
 	}
 	dummies_ = 3;
 	dirty_ = true;
