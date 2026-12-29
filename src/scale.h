@@ -44,7 +44,11 @@ struct Scaling {
 bool needs_filter(const etnablit_layer &l);
 
 // rects: the parts of the layer that will be drawn, in target pixels
-Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &rects);
+Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &rects,
+		     uint32_t target_format = 0);
+
+// Number of filter taps needed for a pass with this step (3, 5, 7, or 9).
+int filter_taps(uint32_t step);
 
 // Coefficients for a pass with this step. Row r is for a sample r/32 into a pixel;
 // the engine mirrors the rows for the other half of the pixel.

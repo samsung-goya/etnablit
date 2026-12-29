@@ -46,16 +46,52 @@ static int submit(etnablit *eb, const std::vector<Stream> &jobs, int in_fence,
 	return ret;
 }
 
-// All planes must be in one dma-buf.
-static int import_buffer(etnablit *eb, const etnablit_buffer &b, uint32_t *handle)
+// Imports a buffer's dma-bufs (one shared fd[0], or separate fds per YUV plane).
+static int import_buffer(etnablit *eb, const etnablit_buffer &b, uint32_t handles[3])
 {
-	// A wrong description would make the GPU read or write past the end
-	off_t size = lseek(b.fd[0], 0, SEEK_END);
-	if (size < 0)
-		return -errno;
-	if ((uint64_t)size < buffer_end(b))
-		return -EINVAL;
-	return eb->device.import_fd(b.fd[0], handle);
+	const Format *f = find_format(b.format);
+	int fds[3] = {b.fd[0], b.fd[0], b.fd[0]};
+
+	for (int p = 1; p < f->planes; p++)
+		if (b.fd[p] > 0)
+			fds[p] = b.fd[p];
+
+	for (int p = 0; p < f->planes; p++) {
+		bool dup = false;
+		for (int q = 0; q < p; q++) {
+			if (fds[p] == fds[q]) {
+				handles[p] = handles[q];
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		// Check that this dma-buf covers every plane referencing it
+		uint64_t need = plane_end(b, p);
+		for (int q = p + 1; q < f->planes; q++)
+			if (fds[q] == fds[p])
+				need = std::max(need, plane_end(b, q));
+		off_t size = lseek(fds[p], 0, SEEK_END);
+		if (size < 0)
+			return -errno;
+		if ((uint64_t)size < need)
+			return -EINVAL;
+		int ret = eb->device.import_fd(fds[p], &handles[p]);
+		if (ret)
+			return ret;
+	}
+	for (int p = f->planes; p < 3; p++)
+		handles[p] = handles[0];
+	return 0;
+}
+
+static int import_single(etnablit *eb, const etnablit_buffer &b, uint32_t *handle)
+{
+	uint32_t h[3] = {};
+	int ret = import_buffer(eb, b, h);
+	*handle = h[0];
+	return ret;
 }
 
 static int reserve_scratch(etnablit *eb, size_t size)
@@ -75,22 +111,28 @@ static int reserve_scratch(etnablit *eb, size_t size)
 	return 0;
 }
 
-// Draws the steps of a frame whose layers have been checked
-static int draw(etnablit *eb, const etnablit_frame &f, const std::vector<Step> &steps,
-		int in_fence, int *out_fence_fd)
+// Draws the prepared steps of a frame whose layers have been checked
+static int draw_prepared(etnablit *eb, const etnablit_frame &f, const PreparedFrame &prep,
+			 int in_fence, int *out_fence_fd)
 {
-	uint32_t target, layers[ETNABLIT_MAX_LAYERS] = {};
+	uint32_t target, layer_planes[ETNABLIT_MAX_LAYERS][3] = {};
+	bool used[ETNABLIT_MAX_LAYERS] = {};
 
-	int ret = import_buffer(eb, *f.target, &target);
+	for (const Step &s : prep.plan.steps)
+		if (s.layer >= 0)
+			used[s.layer] = true;
+
+	int ret = import_single(eb, *f.target, &target);
 	for (uint32_t i = 0; i < f.num_layers && !ret; i++)
-		if (f.layers[i].buffer)
-			ret = import_buffer(eb, *f.layers[i].buffer, &layers[i]);
+		if (used[i] && f.layers[i].buffer)
+			ret = import_buffer(eb, *f.layers[i].buffer, layer_planes[i]);
 	if (!ret)
-		ret = reserve_scratch(eb, scratch_size(f, steps));
+		ret = reserve_scratch(eb, prep.scratch_size);
 	if (ret)
 		return ret;
-	return submit(eb, emit_frame(f, steps, {target, layers, eb->scratch}), in_fence,
-		      out_fence_fd);
+	const bool enhance_vr = eb->caps.features[1] & chipMinorFeatures0_ENHANCE_VR;
+	Handles handles = {target, nullptr, eb->scratch, enhance_vr, layer_planes};
+	return submit(eb, emit_prepared(f, prep, handles), in_fence, out_fence_fd);
 }
 
 int etnablit_open(const char *render_node, struct etnablit **out)
@@ -152,6 +194,7 @@ bool etnablit_can_compose(struct etnablit *, const struct etnablit_frame *f,
 int etnablit_compose(struct etnablit *eb, const struct etnablit_frame *f, int *out_fence_fd)
 {
 	int fence = -1, ret = 0;	// all acquire fences merged; -1 if there are none
+	bool own_fence = false;
 
 	if (out_fence_fd)
 		*out_fence_fd = -1;
@@ -160,18 +203,22 @@ int etnablit_compose(struct etnablit *eb, const struct etnablit_frame *f, int *o
 
 	for (uint32_t i = 0; i < f->num_layers && !ret; i++) {
 		const int next = f->layers[i].acquire_fence;
-		int merged;
-
 		if (next < 0)
 			continue;
-		ret = fence_merge(fence < 0 ? next : fence, next, &merged);
-		if (fence >= 0)
+		if (fence < 0) {
+			fence = next;
+			continue;
+		}
+		int merged;
+		ret = fence_merge(fence, next, &merged);
+		if (own_fence)
 			close(fence);
 		fence = merged;
+		own_fence = true;
 	}
 	if (!ret)
-		ret = draw(eb, *f, make_plan(*f), fence, out_fence_fd);
-	if (fence >= 0)
+		ret = draw_prepared(eb, *f, prepare_frame(*f), fence, out_fence_fd);
+	if (own_fence)
 		close(fence);
 	return ret;
 }
@@ -193,7 +240,7 @@ int etnablit_fill(struct etnablit *eb, const struct etnablit_buffer *t,
 	    (uint32_t)r.right > t->width || (uint32_t)r.bottom > t->height)
 		return -EINVAL;
 
-	int ret = import_buffer(eb, *t, &handle);
+	int ret = import_single(eb, *t, &handle);
 	if (ret)
 		return ret;
 
@@ -228,5 +275,52 @@ int etnablit_copy(struct etnablit *eb, const struct etnablit_buffer *t, int32_t 
 	    (uint32_t)l.dst.right > t->width || (uint32_t)l.dst.bottom > t->height)
 		return -EINVAL;
 
-	return draw(eb, {t, 0, &l, 1, false}, {{0, {l.dst}}}, -1, out_fence_fd);
+	etnablit_frame frame = {};
+	frame.target = t;
+	frame.layers = &l;
+	frame.num_layers = 1;
+	frame.damage = &l.dst;
+	frame.num_damage = 1;
+	return draw_prepared(eb, frame, prepare_frame(frame), -1, out_fence_fd);
+}
+
+int etnablit_blit(struct etnablit *eb, const struct etnablit_buffer *t,
+		  const struct etnablit_rect *dst_rect, const struct etnablit_buffer *source,
+		  const struct etnablit_rect *src_rect, uint32_t transform, enum etnablit_yuv yuv,
+		  bool dither, int *out_fence_fd)
+{
+	if (out_fence_fd)
+		*out_fence_fd = -1;
+	if (!check_target(*t))
+		return -EINVAL;
+
+	etnablit_rect sr = {0, 0, (int32_t)source->width, (int32_t)source->height};
+	if (src_rect)
+		sr = *src_rect;
+	etnablit_rect dr = {0, 0, (int32_t)t->width, (int32_t)t->height};
+	if (dst_rect)
+		dr = *dst_rect;
+	if (dr.left < 0 || dr.top < 0 || dr.left >= dr.right || dr.top >= dr.bottom ||
+	    (uint32_t)dr.right > t->width || (uint32_t)dr.bottom > t->height)
+		return -EINVAL;
+
+	etnablit_layer l = {};
+	l.buffer = source;
+	l.crop = {(float)sr.left, (float)sr.top, (float)sr.right, (float)sr.bottom};
+	l.dst = dr;
+	l.transform = transform;
+	l.yuv = yuv;
+	l.alpha = 255;
+	l.acquire_fence = -1;
+	if (check_layer(l) != ETNABLIT_OK)
+		return -EINVAL;
+
+	etnablit_frame frame = {};
+	frame.target = t;
+	frame.layers = &l;
+	frame.num_layers = 1;
+	frame.dither = dither;
+	frame.damage = &dr;
+	frame.num_damage = 1;
+	return draw_prepared(eb, frame, prepare_frame(frame), -1, out_fence_fd);
 }

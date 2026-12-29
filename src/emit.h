@@ -6,6 +6,7 @@
 
 #include "etnablit.h"
 #include "plan.h"
+#include "scale.h"
 #include "stream.h"
 
 namespace eb2d {
@@ -29,12 +30,25 @@ struct Handles {
 	uint32_t target;
 	const uint32_t *layers;	// one per layer; ignored for solid colours
 	uint32_t scratch;	// at least scratch_size() bytes; ignored if that is 0
+	bool enhance_vr = false;
+	const uint32_t (*layer_planes)[3] = nullptr;	// optional per-plane handles
 };
+
+struct PreparedFrame {
+	FramePlan plan;
+	std::vector<Scaling> scalings;	// indexed by step index (empty if not filtered)
+	size_t scratch_size = 0;
+};
+
+PreparedFrame prepare_frame(const etnablit_frame &frame);
 
 size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps);
 
 // The jobs for a whole frame, to be submitted in order.
 std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<Step> &steps,
 			       const Handles &handles);
+
+std::vector<Stream> emit_prepared(const etnablit_frame &frame, const PreparedFrame &prep,
+				  const Handles &handles);
 
 } // namespace eb2d

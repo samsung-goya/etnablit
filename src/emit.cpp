@@ -46,16 +46,34 @@ static void draw(Stream &s, const etnablit_rect *rects, size_t count)
 	}
 }
 
-void emit_fill(Stream &s, const Target &t, const etnablit_rect *rects, size_t count,
-	       uint32_t argb)
+// Standard 4x4 Bayer ordered dither matrix (0..15), nibble-packed row-major
+static constexpr uint32_t kBayerLow = 0x6e4ca280u;
+static constexpr uint32_t kBayerHigh = 0x5df791b3u;
+
+static void set_dither(Stream &s, bool dither)
+{
+	if (dither)
+		s.states(VIVS_DE_PE_DITHER_LOW, {kBayerLow, kBayerHigh});
+	else
+		s.states(VIVS_DE_PE_DITHER_LOW, {~0u, ~0u});
+}
+
+static void emit_fill_impl(Stream &s, const Target &t, const etnablit_rect *rects, size_t count,
+			   uint32_t argb, bool dither)
 {
 	set_target(s, t, VIVS_DE_DEST_CONFIG_COMMAND_CLEAR);
 	set_rop(s, t, 0xcc);	// "copy source"; the brush ROP gives garbage here
 	s.state(VIVS_DE_ALPHA_CONTROL, 0);
 	s.states(VIVS_DE_GLOBAL_SRC_COLOR, {0, 0, 0, 0, 0});	// clears obey these too
-	s.states(VIVS_DE_PE_DITHER_LOW, {~0u, ~0u});
+	set_dither(s, dither);
 	s.state(VIVS_DE_CLEAR_PIXEL_VALUE32, argb);
 	draw(s, rects, count);
+}
+
+void emit_fill(Stream &s, const Target &t, const etnablit_rect *rects, size_t count,
+	       uint32_t argb)
+{
+	emit_fill_impl(s, t, rects, count, argb, false);
 }
 
 // v * k / 255 with the rounding of the 2D engine
@@ -135,7 +153,7 @@ static void set_source(Stream &s, const etnablit_buffer &b, uint32_t handle)
 }
 
 static void set_blit(Stream &s, const Target &t, const Blend &b, uint32_t rop,
-		     uint32_t transform)
+		     uint32_t transform, bool dither = false)
 {
 	// Rotation comes first in the hardware and last in the transform, so after
 	// turning by 90 degrees the flips change places.
@@ -154,21 +172,22 @@ static void set_blit(Stream &s, const Target &t, const Blend &b, uint32_t rop,
 	s.states(VIVS_DE_ALPHA_CONTROL, {b.control, b.modes});
 	// source and target colour, multiply modes, transparency, PE control
 	s.states(VIVS_DE_GLOBAL_SRC_COLOR, {b.global, 0, b.multiply, 0, 0});
-	s.states(VIVS_DE_PE_DITHER_LOW, {~0u, ~0u});
+	set_dither(s, dither);
 }
 
 static void emit_solid(Stream &s, const Target &t, const etnablit_layer &l,
-		       const etnablit_rect *rects, size_t count, bool bare)
+		       const etnablit_rect *rects, size_t count, bool bare, bool dither)
 {
 	if (is_opaque(l) || bare) {
-		emit_fill(s, t, rects, count, is_opaque(l) ? l.color : premultiplied_color(l));
+		emit_fill_impl(s, t, rects, count, is_opaque(l) ? l.color : premultiplied_color(l),
+			       dither);
 		return;
 	}
 
 	Blend b = {VIVS_DE_ALPHA_CONTROL_ENABLE_ON, kOver, 0, 0};
 	// The brush needs no source, but an address left by another job may be invalid
 	set_source(s, *t.buffer, t.handle);
-	set_blit(s, t, b, 0xf0, 0);
+	set_blit(s, t, b, 0xf0, 0, dither);
 	s.states(VIVS_DE_PATTERN_MASK_LOW, {~0u, ~0u, 0, premultiplied_color(l)});
 	s.state(VIVS_DE_PATTERN_CONFIG, VIVS_DE_PATTERN_CONFIG_INIT_TRIGGER(3));
 	draw(s, rects, count);
@@ -176,7 +195,8 @@ static void emit_solid(Stream &s, const Target &t, const etnablit_layer &l,
 
 // Draws an unscaled image
 static void emit_blits(Stream &s, const Target &t, const etnablit_layer &l, uint32_t handle,
-		       const Blend &blend, const etnablit_rect *rects, size_t count)
+		       const Blend &blend, const etnablit_rect *rects, size_t count,
+		       bool dither = false)
 {
 	const etnablit_buffer &b = *l.buffer;
 	const etnablit_rect &d = l.dst;
@@ -184,7 +204,7 @@ static void emit_blits(Stream &s, const Target &t, const etnablit_layer &l, uint
 	const int32_t bottom = l.crop.bottom;
 
 	set_source(s, b, handle);
-	set_blit(s, t, blend, 0xcc, l.transform);
+	set_blit(s, t, blend, 0xcc, l.transform, dither);
 
 	for (size_t i = 0; i < count; i++) {
 		const etnablit_rect &r = rects[i];
@@ -218,34 +238,65 @@ static uint32_t color_control(const etnablit_layer &l)
 	return c;
 }
 
-static void emit_pass(Stream &s, const Target &t, const Pass &p, uint32_t from,
-		      uint32_t color, const Blend &blend, const Window *windows, size_t count)
+// Small cache of packed 9-tap filter kernels keyed by 16.16 step
+static const uint32_t *cached_kernel(uint32_t step)
+{
+	static constexpr size_t kWords = (kFilterRows * kFilterTaps + 1) / 2;
+	struct Entry {
+		uint32_t step;
+		uint32_t words[kWords];
+	};
+	static thread_local Entry cache[16] = {};
+	static thread_local size_t next = 0;
+
+	for (const Entry &e : cache)
+		if (e.step == step)
+			return e.words;
+
+	Entry &e = cache[next++ & 15];
+	e.step = step;
+	int16_t kernel[kFilterRows][kFilterTaps];
+	filter_kernel(step, kernel);
+	std::fill(std::begin(e.words), std::end(e.words), 0);
+	for (int i = 0; i < kFilterRows * kFilterTaps; i++)
+		e.words[i / 2] |= (uint32_t)(uint16_t)kernel[i / kFilterTaps][i % kFilterTaps]
+				  << (i % 2 * 16);
+	return e.words;
+}
+
+static void emit_pass(Stream &s, const Target &t, const Pass &p, const uint32_t from[3],
+		      uint32_t color, const Blend &blend, const Window *windows, size_t count,
+		      bool enhance_vr, bool dither, bool &dirty, bool &chroma_dirty)
 {
 	const Format *f = find_format(p.from.format);
-	int16_t kernel[kFilterRows][kFilterTaps];
-	uint32_t words[(kFilterRows * kFilterTaps + 1) / 2] = {};
+	static constexpr size_t kWords = (kFilterRows * kFilterTaps + 1) / 2;
 
 	// The pass may read what the last one wrote, blend over it, or reuse the scratch.
 	// This also empties the chroma cache, see below.
-	s.flush();
-	filter_kernel(p.step, kernel);
-	for (int i = 0; i < kFilterRows * kFilterTaps; i++)
-		words[i / 2] |= (uint32_t)(uint16_t)kernel[i / kFilterTaps][i % kFilterTaps]
-				<< (i % 2 * 16);
-	s.states(VIVS_DE_FILTER_KERNEL(0), words, std::size(words));
+	if (dirty || chroma_dirty) {
+		s.flush();
+		dirty = chroma_dirty = false;
+	}
+	s.states(VIVS_DE_FILTER_KERNEL(0), cached_kernel(p.step), kWords);
 
-	set_source(s, p.from, from);
+	set_source(s, p.from, from[0]);
 	// Formats with fewer planes ignore these, but no address may be left unset
 	const int u = f->planes > 1 ? 1 : 0, v = f->planes > 2 ? 2 : u;
-	s.address(VIVS_DE_UPLANE_ADDRESS, from, p.from.offset[u], false);
+	s.address(VIVS_DE_UPLANE_ADDRESS, from[u], p.from.offset[u], false);
 	s.state(VIVS_DE_UPLANE_STRIDE, p.from.pitch[u]);
-	s.address(VIVS_DE_VPLANE_ADDRESS, from, p.from.offset[v], false);
+	s.address(VIVS_DE_VPLANE_ADDRESS, from[v], p.from.offset[v], false);
 	s.state(VIVS_DE_VPLANE_STRIDE, p.from.pitch[v]);
 
-	set_blit(s, t, blend, 0xcc, 0);
+	set_blit(s, t, blend, 0xcc, 0, dither);
 	set_target(s, t, p.vertical ? VIVS_DE_DEST_CONFIG_COMMAND_VER_FILTER_BLT
 				    : VIVS_DE_DEST_CONFIG_COMMAND_HOR_FILTER_BLT);
 	s.state(VIVS_DE_PE_CONTROL, color);
+	if (enhance_vr) {
+		s.state(VIVS_DE_VR_CONFIG_EX,
+			(p.vertical ? VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_PIXELS32
+				    : VIVS_DE_VR_CONFIG_EX_VERTICAL_LINE_WIDTH_AUTO) |
+			VIVS_DE_VR_CONFIG_EX_FILTER_TAP(filter_taps(p.step)));
+	}
 
 	const uint32_t one = 1 << 16;
 	s.states(VIVS_DE_STRETCH_FACTOR_LOW, {p.vertical ? one : p.step,
@@ -257,8 +308,10 @@ static void emit_pass(Stream &s, const Target &t, const Pass &p, uint32_t from,
 		const etnablit_rect &r = windows[i].rect;
 		// The engine keeps chroma from the last rectangle, even of another buffer,
 		// and uses it again if the source positions are alike
-		if (i && f->yuv)
+		if (i && f->yuv) {
 			s.flush();
+			dirty = chroma_dirty = false;
+		}
 		// source position, then target rectangle
 		s.states(VIVS_DE_VR_SOURCE_ORIGIN_LOW,
 			 {windows[i].x, windows[i].y, (uint32_t)(r.left | r.top << 16),
@@ -267,35 +320,49 @@ static void emit_pass(Stream &s, const Target &t, const Pass &p, uint32_t from,
 		s.state(VIVS_DE_VR_CONFIG, p.vertical
 						   ? VIVS_DE_VR_CONFIG_START_VERTICAL_BLIT
 						   : VIVS_DE_VR_CONFIG_START_HORIZONTAL_BLIT);
+		dirty = true;
+		chroma_dirty |= f->yuv;
 	}
 }
 
-void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const Step &step,
-		uint32_t handle, uint32_t scratch)
+static void emit_layer_impl(Stream &s, const Target &t, const etnablit_layer &layer,
+			    const Step &step, const uint32_t layer_handles[3], uint32_t scratch,
+			    const Scaling *pre_scaling, bool enhance_vr, bool dither, bool &dirty,
+			    bool &chroma_dirty)
 {
 	const bool opaque = is_opaque(layer);
 	const bool alpha = layer.buffer && find_format(layer.buffer->format)->alpha;
 	etnablit_layer l = layer;
-	Scaling scaling = {};
+	Scaling local_scaling = {};
+	const Scaling *scaling = nullptr;
+	uint32_t cur[3] = {layer_handles[0], layer_handles[1], layer_handles[2]};
 	uint32_t color = 0;
 
 	if (needs_filter(l)) {
-		scaling = plan_scaling(l, step.rects);
+		if (pre_scaling) {
+			scaling = pre_scaling;
+		} else {
+			local_scaling = plan_scaling(l, step.rects, t.buffer->format);
+			scaling = &local_scaling;
+		}
 		color = color_control(l);
-		for (const Pass &p : scaling.passes) {
+		for (const Pass &p : scaling->passes) {
 			if (!p.to.width)
 				break;
-			emit_pass(s, {&p.to, scratch}, p, handle, color, {}, p.windows.data(),
-				  p.windows.size());
-			handle = scratch;
+			emit_pass(s, {&p.to, scratch}, p, cur, color, {}, p.windows.data(),
+				  p.windows.size(), enhance_vr, false, dirty, chroma_dirty);
+			cur[0] = cur[1] = cur[2] = scratch;
 			color = 0;	// scratch is RGB
 			l.buffer = &p.to;
 		}
-		if (!scaling.direct)
+		if (!scaling->direct && dirty) {
 			s.flush();	// blits read the scratch
-		l.crop = scaling.crop;
+			dirty = chroma_dirty = false;
+		}
+		l.crop = scaling->crop;
 	}
 
+	const bool direct = scaling && scaling->direct;
 	const size_t parts[] = {0, step.bare, step.rects.size()};
 	for (int i = 0; i < 2; i++) {
 		const size_t from = parts[i], count = parts[i + 1] - from;
@@ -305,20 +372,34 @@ void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const S
 			continue;
 		// Blending reads the target, and does not wait for earlier draws by itself.
 		// The rest needs no flush: the plan never lets it cover anything drawn.
-		// Filter passes always flush.
-		if (!bare && !opaque && !scaling.direct)
+		// Filter passes flush on their own when needed.
+		if (!bare && !opaque && !direct && dirty) {
 			s.flush();
-		if (!l.buffer)
-			emit_solid(s, t, l, &step.rects[from], count, bare);
-		else if (scaling.direct)
-			emit_pass(s, t, scaling.passes.back(), handle, color,
+			dirty = chroma_dirty = false;
+		}
+		if (!l.buffer) {
+			emit_solid(s, t, l, &step.rects[from], count, bare, dither);
+			dirty = true;
+		} else if (direct) {
+			emit_pass(s, t, scaling->passes.back(), cur, color,
 				  blend_state(alpha, layer, bare),
-				  &scaling.passes.back().windows[from], count);
-		else
-			emit_blits(s, t, l, handle,
+				  &scaling->passes.back().windows[from], count, enhance_vr, dither,
+				  dirty, chroma_dirty);
+		} else {
+			emit_blits(s, t, l, cur[0],
 				   blend_state(find_format(l.buffer->format)->alpha, l, bare),
-				   &step.rects[from], count);
+				   &step.rects[from], count, dither);
+			dirty = true;
+		}
 	}
+}
+
+void emit_layer(Stream &s, const Target &t, const etnablit_layer &layer, const Step &step,
+		uint32_t handle, uint32_t scratch)
+{
+	uint32_t h[3] = {handle, handle, handle};
+	bool dirty = true, chroma_dirty = true;
+	emit_layer_impl(s, t, layer, step, h, scratch, nullptr, false, false, dirty, chroma_dirty);
 }
 
 // Divides the target's colours by its alpha, in place. The engine is at most 3 off.
@@ -336,49 +417,97 @@ static void emit_straighten(Stream &s, const Target &t, const std::vector<etnabl
 	emit_blits(s, t, l, t.handle, divide, rects.data(), rects.size());
 }
 
+PreparedFrame prepare_frame(const etnablit_frame &frame)
+{
+	PreparedFrame prep;
+	prep.plan = plan_frame(frame);
+	prep.scalings.resize(prep.plan.steps.size());
+	for (size_t i = 0; i < prep.plan.steps.size(); i++) {
+		const Step &step = prep.plan.steps[i];
+		if (step.layer >= 0 && needs_filter(frame.layers[step.layer])) {
+			prep.scalings[i] = plan_scaling(frame.layers[step.layer], step.rects,
+							frame.target->format);
+			prep.scratch_size = std::max(prep.scratch_size, prep.scalings[i].scratch);
+		}
+	}
+	return prep;
+}
+
 size_t scratch_size(const etnablit_frame &frame, const std::vector<Step> &steps)
 {
 	size_t size = 0;
 
 	for (const Step &step : steps)
 		if (step.layer >= 0 && needs_filter(frame.layers[step.layer]))
-			size = std::max(size, plan_scaling(frame.layers[step.layer],
-							   step.rects).scratch);
+			size = std::max(size, plan_scaling(frame.layers[step.layer], step.rects,
+							   frame.target->format).scratch);
 	return size;
 }
 
-std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<Step> &steps,
-			       const Handles &handles)
+static std::vector<Stream> emit_steps(const etnablit_frame &frame, const std::vector<Step> &steps,
+				      const std::vector<Scaling> *scalings,
+				      const std::vector<etnablit_rect> *translucent,
+				      const Handles &handles)
 {
 	const Target t = {frame.target, handles.target};
 	std::vector<Stream> jobs(1);
+	bool dirty = false, chroma_dirty = false;
 	// the current job, or a new one if that is long enough
 	auto next = [&]() -> Stream & {
 		if (jobs.back().words.size() > kJobWords) {
 			jobs.back().end();
 			jobs.emplace_back();
 			jobs.back().begin();
+			dirty = chroma_dirty = false;
 		}
 		return jobs.back();
 	};
 
 	jobs.back().begin();
-	for (const Step &step : steps) {
+	for (size_t i = 0; i < steps.size(); i++) {
+		const Step &step = steps[i];
 		Stream &s = next();
 
-		if (step.layer < 0)
-			emit_fill(s, t, step.rects.data(), step.rects.size(), frame.background);
-		else
-			emit_layer(s, t, frame.layers[step.layer], step,
-				   handles.layers[step.layer], handles.scratch);
+		if (step.layer < 0) {
+			emit_fill_impl(s, t, step.rects.data(), step.rects.size(),
+				       frame.background, frame.dither);
+			dirty = true;
+		} else {
+			uint32_t h[3];
+			if (handles.layer_planes) {
+				for (int p = 0; p < 3; p++)
+					h[p] = handles.layer_planes[step.layer][p];
+			} else {
+				h[0] = h[1] = h[2] = handles.layers[step.layer];
+			}
+			const Scaling *sc = scalings && !(*scalings)[i].passes.empty()
+						    ? &(*scalings)[i]
+						    : nullptr;
+			emit_layer_impl(s, t, frame.layers[step.layer], step, h, handles.scratch,
+					sc, handles.enhance_vr, frame.dither, dirty, chroma_dirty);
+		}
 	}
 	if (frame.straight_alpha) {
-		const std::vector<etnablit_rect> parts = translucent_parts(frame);
+		std::vector<etnablit_rect> local;
+		const std::vector<etnablit_rect> &parts =
+			translucent ? *translucent : (local = translucent_parts(frame));
 		if (!parts.empty())
 			emit_straighten(next(), t, parts);
 	}
 	jobs.back().end();
 	return jobs;
+}
+
+std::vector<Stream> emit_frame(const etnablit_frame &frame, const std::vector<Step> &steps,
+			       const Handles &handles)
+{
+	return emit_steps(frame, steps, nullptr, nullptr, handles);
+}
+
+std::vector<Stream> emit_prepared(const etnablit_frame &frame, const PreparedFrame &prep,
+				  const Handles &handles)
+{
+	return emit_steps(frame, prep.plan.steps, &prep.scalings, &prep.plan.translucent, handles);
 }
 
 } // namespace eb2d

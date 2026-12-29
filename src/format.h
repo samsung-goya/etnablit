@@ -32,7 +32,8 @@ const Format *find_format(uint32_t fourcc);
 // ETNABLIT_OK or the reason why the engine cannot read this buffer
 etnablit_verdict check_buffer(const etnablit_buffer &b);
 bool check_target(const etnablit_buffer &b);
-// Offset of the first byte after the image. The buffer must have passed check_buffer().
+// Offset of the first byte after the image (or one plane). The buffer must have passed check_buffer().
 uint64_t buffer_end(const etnablit_buffer &b);
+uint64_t plane_end(const etnablit_buffer &b, int plane);
 
 } // namespace eb2d

@@ -9,8 +9,8 @@
 
 namespace eb2d {
 
-// The filter has 9 taps, which is too few beyond this
-static constexpr float kMaxDownscale = 4.0f;
+// Each filter pass handles up to 4x downscale; chaining two passes per axis reaches 16x.
+static constexpr float kMaxDownscale = 16.0f;
 static constexpr int32_t kMaxPosition = 32767;
 
 static int32_t width(const etnablit_rect &r) { return r.right - r.left; }
@@ -119,6 +119,20 @@ Grid::Grid(const etnablit_frame &frame)
 
 	x_ = {0, w};
 	y_ = {0, h};
+	std::vector<etnablit_rect> dmg;
+	if (frame.damage && frame.num_damage) {
+		dmg.reserve(frame.num_damage);
+		for (uint32_t i = 0; i < frame.num_damage; i++) {
+			const etnablit_rect &d = frame.damage[i];
+			etnablit_rect c = {std::max(d.left, 0), std::max(d.top, 0),
+					   std::min(d.right, w), std::min(d.bottom, h)};
+			if (width(c) > 0 && height(c) > 0) {
+				dmg.push_back(c);
+				x_.insert(x_.end(), {c.left, c.right});
+				y_.insert(y_.end(), {c.top, c.bottom});
+			}
+		}
+	}
 	for (uint32_t i = 0; i < frame.num_layers; i++) {
 		const etnablit_layer &l = frame.layers[i];
 		etnablit_rect &c = clipped[i];
@@ -158,6 +172,22 @@ Grid::Grid(const etnablit_frame &frame)
 		for (uint64_t &cell : cells_)
 			if (cell != 1)
 				cell &= ~1ull;
+
+	if (frame.damage && frame.num_damage) {
+		for (size_t y = 0; y + 1 < y_.size(); y++)
+			for (size_t x = 0; x < columns; x++) {
+				bool hit = false;
+				for (const etnablit_rect &d : dmg) {
+					if (x_[x] >= d.left && x_[x] < d.right &&
+					    y_[y] >= d.top && y_[y] < d.bottom) {
+						hit = true;
+						break;
+					}
+				}
+				if (!hit)
+					cells_[y * columns + x] = 0;
+			}
+	}
 }
 
 std::vector<etnablit_rect> Grid::visible(int bit, Below below) const
@@ -213,9 +243,8 @@ template <typename F> std::vector<etnablit_rect> Grid::select(F pick) const
 	return out;
 }
 
-std::vector<Step> make_plan(const etnablit_frame &frame)
+static std::vector<Step> build_steps(const Grid &grid, const etnablit_frame &frame)
 {
-	Grid grid(frame);
 	std::vector<Step> steps;
 
 	for (int i = -1; i < (int)frame.num_layers; i++) {
@@ -229,9 +258,24 @@ std::vector<Step> make_plan(const etnablit_frame &frame)
 	return steps;
 }
 
+std::vector<Step> make_plan(const etnablit_frame &frame)
+{
+	return build_steps(Grid(frame), frame);
+}
+
 std::vector<etnablit_rect> translucent_parts(const etnablit_frame &frame)
 {
 	return Grid(frame).translucent(frame);
+}
+
+FramePlan plan_frame(const etnablit_frame &frame)
+{
+	Grid grid(frame);
+	FramePlan p;
+	p.steps = build_steps(grid, frame);
+	if (frame.straight_alpha)
+		p.translucent = grid.translucent(frame);
+	return p;
 }
 
 } // namespace eb2d

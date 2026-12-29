@@ -279,6 +279,26 @@ static void costs()
 	expect("flipped video", video, 1000, 600, ETNABLIT_FLIP_X, all + all);
 	f.background = 0xff0000ff;
 	expect("blend over blue", image, 1000, 600, 0, all + all);
+
+	// 8x and 16x multi-pass downscaling + dither + damage
+	etnablit_buffer big;
+	memory[1] = lay_out(big, 1280, 720, DRM_FORMAT_NV12);
+	l.buffer = &big;
+	l.crop = {0, 0, 1280, 720};
+	l.dst = {0, 0, 80, 45};	// 16x downscale
+	l.transform = 0;
+	f.background = 0;
+	f.dither = true;
+	etnablit_rect dmg = {0, 0, 80, 45};
+	f.damage = &dmg;
+	f.num_damage = 1;
+	PreparedFrame prep = prepare_frame(f);
+	memory[2] = prep.scratch_size;
+	const uint32_t h[] = {1};
+	for (const Stream &s : emit_prepared(f, prep, {0, h, 2, true})) {
+		std::string e = check_stream(s, memory);
+		CHECK(e.empty(), "16x downscale: %s", e.c_str());
+	}
 }
 
 static bool same(const std::vector<etnablit_rect> &a, const std::vector<etnablit_rect> &b)

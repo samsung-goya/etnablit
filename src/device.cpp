@@ -199,34 +199,34 @@ void Device::age_imports()
 
 int Device::submit(const Stream &s, int in_fence, int *out_fence)
 {
-	std::vector<drm_etnaviv_gem_submit_bo> bos;
-	std::vector<drm_etnaviv_gem_submit_reloc> relocs;
+	bos_.clear();
+	relocs_.clear();
 
-	relocs.reserve(s.relocs.size());
+	relocs_.reserve(s.relocs.size());
 	for (const Reloc &r : s.relocs) {
 		size_t i = 0;
-		while (i < bos.size() && bos[i].handle != r.handle)
+		while (i < bos_.size() && bos_[i].handle != r.handle)
 			i++;
-		if (i == bos.size()) {
-			bos.push_back({});
-			bos[i].handle = r.handle;
+		if (i == bos_.size()) {
+			bos_.push_back({});
+			bos_[i].handle = r.handle;
 		}
-		bos[i].flags |= r.write ? ETNA_SUBMIT_BO_WRITE : ETNA_SUBMIT_BO_READ;
+		bos_[i].flags |= r.write ? ETNA_SUBMIT_BO_WRITE : ETNA_SUBMIT_BO_READ;
 
 		drm_etnaviv_gem_submit_reloc rel = {};
 		rel.submit_offset = r.word * 4;
 		rel.reloc_idx = i;
 		rel.reloc_offset = r.offset;
-		relocs.push_back(rel);
+		relocs_.push_back(rel);
 	}
 
 	drm_etnaviv_gem_submit req = {};
 	req.pipe = pipe_;
 	req.exec_state = ETNA_PIPE_2D;
-	req.nr_bos = bos.size();
-	req.bos = (uintptr_t)bos.data();
-	req.nr_relocs = relocs.size();
-	req.relocs = (uintptr_t)relocs.data();
+	req.nr_bos = bos_.size();
+	req.bos = (uintptr_t)bos_.data();
+	req.nr_relocs = relocs_.size();
+	req.relocs = (uintptr_t)relocs_.data();
 	req.stream_size = s.words.size() * 4;
 	req.stream = (uintptr_t)s.words.data();
 	req.fence_fd = in_fence;

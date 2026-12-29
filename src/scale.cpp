@@ -22,6 +22,17 @@ bool needs_filter(const etnablit_layer &l)
 	return l.buffer && (find_format(l.buffer->format)->yuv || !is_unscaled(l));
 }
 
+int filter_taps(uint32_t step)
+{
+	if (step <= (1u << 16))
+		return 3;
+	if (step <= (2u << 16))
+		return 5;
+	if (step <= (3u << 16))
+		return 7;
+	return 9;
+}
+
 void filter_kernel(uint32_t step, int16_t kernel[kFilterRows][kFilterTaps])
 {
 	// A triangle, made wider when the image shrinks so that no pixel is skipped
@@ -66,13 +77,15 @@ struct Axis {
 	{
 		if (!resampled())
 			return (int32_t)start + from;
-		return std::clamp((int32_t)std::floor(position(from)) - kReach - 1, low, high - 1);
+		int32_t reach = std::max(kReach, (int32_t)std::ceil(step * 0.5));
+		return std::clamp((int32_t)std::floor(position(from)) - reach - 1, low, high - 1);
 	}
 	int32_t last() const
 	{
 		if (!resampled())
 			return (int32_t)start + to;
-		return std::clamp((int32_t)std::floor(position(to - 1)) + kReach + 2, low + 1, high);
+		int32_t reach = std::max(kReach, (int32_t)std::ceil(step * 0.5));
+		return std::clamp((int32_t)std::floor(position(to - 1)) + reach + 2, low + 1, high);
 	}
 
 	// Continue with an image of only the output pixels needed
@@ -126,7 +139,8 @@ static bool is_direct(const etnablit_layer &l)
 	return !l.transform;
 }
 
-Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &rects)
+Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &rects,
+		     uint32_t target_format)
 {
 	int32_t w = l.dst.right - l.dst.left, h = l.dst.bottom - l.dst.top;
 	if (l.transform & ETNABLIT_ROT_90)
@@ -143,20 +157,63 @@ Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &
 	}
 
 	Scaling s = {};
-	const uint32_t format = find_format(l.buffer->format)->alpha ? DRM_FORMAT_ARGB8888
-								     : DRM_FORMAT_XRGB8888;
+	const Format *src_fmt = find_format(l.buffer->format);
+	const Format *dst_fmt = target_format ? find_format(target_format) : nullptr;
+	const bool rgb565_scratch = !src_fmt->alpha && dst_fmt && !dst_fmt->alpha &&
+				    dst_fmt->bytes == 2;
+	const uint32_t format = src_fmt->alpha ? DRM_FORMAT_ARGB8888
+				: rgb565_scratch ? DRM_FORMAT_RGB565
+						 : DRM_FORMAT_XRGB8888;
+	const uint32_t scratch_bpp = rgb565_scratch ? 2 : 4;
 	etnablit_buffer from = *l.buffer;
 
 	for (bool last = false; !last;) {
-		last = !(x.resampled() && y.resampled());
+		const bool x_multi = x.step > 4.0, y_multi = y.step > 4.0;
+		last = !(x.resampled() && y.resampled()) && !x_multi && !y_multi;
 		bool vertical = y.resampled();
-		if (!last) {
+		if (x_multi != y_multi) {
+			vertical = y_multi;
+		} else if (!last) {
 			// whichever order makes the smaller image in between
 			vertical = (int64_t)(x.last() - x.first()) * (y.to - y.from) <=
 				   (int64_t)(y.last() - y.first()) * (x.to - x.from);
 		}
 
 		Axis &along = vertical ? y : x, &across = vertical ? x : y;
+		const bool multi = along.step > 4.0;
+		if (multi) {
+			const int32_t out_n = along.to - along.from;
+			const double span = out_n * along.step;
+			const int32_t mid_n = std::max<int32_t>(
+				out_n, (int32_t)std::ceil(out_n * std::sqrt(along.step)));
+			const double step1 = span / mid_n;
+			const double src0 = along.start + along.from * along.step;
+			const uint32_t start = fixed(src0 + 0.5 * step1 + 1 / 64.0);
+			const uint32_t other = fixed(across.first() + 0.5);
+
+			Pass p = {vertical, fixed(step1), from, {x.low, y.low, x.high, y.high},
+				  {}, {}};
+			across.cut();
+			const double step2 = (double)mid_n / out_n;
+			along.start = -along.from * step2;
+			along.step = step2;
+			along.low = 0;
+			along.high = mid_n;
+			p.windows.push_back({{0, 0, x.high, y.high}, vertical ? other : start,
+					     vertical ? start : other});
+			p.to.width = x.high;
+			p.to.height = y.high;
+			p.to.format = format;
+			p.to.offset[0] = s.scratch;
+			p.to.pitch[0] = (x.high * scratch_bpp + kPitchAlign - 1) &
+					~(kPitchAlign - 1);
+			s.scratch += (size_t)p.to.pitch[0] * y.high;
+			s.scratch = (s.scratch + kCacheLine - 1) & ~(kCacheLine - 1);
+			from = p.to;
+			s.passes.push_back(std::move(p));
+			continue;
+		}
+
 		Pass p = {vertical, fixed(along.step), from, {x.low, y.low, x.high, y.high}, {}, {}};
 		if (last && is_direct(l)) {
 			s.direct = true;
@@ -178,7 +235,7 @@ Scaling plan_scaling(const etnablit_layer &l, const std::vector<etnablit_rect> &
 		p.to.height = y.high;
 		p.to.format = format;
 		p.to.offset[0] = s.scratch;
-		p.to.pitch[0] = (x.high * 4 + kPitchAlign - 1) & ~(kPitchAlign - 1);
+		p.to.pitch[0] = (x.high * scratch_bpp + kPitchAlign - 1) & ~(kPitchAlign - 1);
 		s.scratch += (size_t)p.to.pitch[0] * y.high;
 		s.scratch = (s.scratch + kCacheLine - 1) & ~(kCacheLine - 1);
 		from = p.to;

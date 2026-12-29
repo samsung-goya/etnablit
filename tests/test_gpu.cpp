@@ -239,7 +239,7 @@ static void bad_arguments()
 	CHECK(etnablit_can_compose(eb, &f, nullptr), "the description alone looks fine");
 	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "past the end of a layer");
 	b = im.b;
-	l.dst.right = 15;	// more than 4 to 1
+	l.dst.right = 3;	// more than 16 to 1
 	enum etnablit_verdict v = ETNABLIT_OK;
 	CHECK(!etnablit_can_compose(eb, &f, &v) && v == ETNABLIT_BAD_SCALE, "scaling: %d", v);
 	CHECK(etnablit_compose(eb, &f, nullptr) == -EINVAL, "scaling");
@@ -854,6 +854,152 @@ static void fences()
 	etnablit_close(b);
 }
 
+static void new_features()
+{
+	etnablit *eb = open_or_die();
+
+	// 1. Damage rects: only the dirty region is overwritten
+	{
+		Image target(256, 128, DRM_FORMAT_ARGB8888);
+		target.set(0x5a);
+		etnablit_layer l = {};
+		l.color = 0xff112233;
+		l.dst = {0, 0, 256, 128};
+		l.alpha = 255;
+		l.acquire_fence = -1;
+		etnablit_rect dmg = {50, 40, 200, 100};
+		etnablit_frame f = {};
+		f.target = &target.b;
+		f.layers = &l;
+		f.num_layers = 1;
+		f.damage = &dmg;
+		f.num_damage = 1;
+		CHECK(!etnablit_compose(eb, &f, nullptr), "damage compose");
+		int bad = wrong(target, dmg, 0xff112233, 0x5a);
+		CHECK(!bad, "damage rect: %d wrong pixels", bad);
+	}
+
+	// 2. Hardware 2D dithering on RGB565
+	{
+		Image src(128, 32, DRM_FORMAT_XRGB8888);
+		allocator.cpu_begin(src.handle, true);
+		for (int y = 0; y < 32; y++)
+			for (int x = 0; x < 128; x++) {
+				uint32_t g = (uint32_t)(x * 2);
+				((uint32_t *)(src.map + y * src.b.pitch[0]))[x] =
+					0xff000000u | g << 16 | g << 8 | g;
+			}
+		allocator.cpu_end(src.handle);
+		Image nodith(128, 32, DRM_FORMAT_RGB565), dith(128, 32, DRM_FORMAT_RGB565);
+		CHECK(!etnablit_blit(eb, &nodith.b, nullptr, &src.b, nullptr, 0,
+				     ETNABLIT_BT601_LIMITED, false, nullptr),
+		      "blit no dither");
+		CHECK(!etnablit_blit(eb, &dith.b, nullptr, &src.b, nullptr, 0,
+				     ETNABLIT_BT601_LIMITED, true, nullptr),
+		      "blit dither");
+		allocator.cpu_begin(nodith.handle, false);
+		allocator.cpu_begin(dith.handle, false);
+		int diffs = 0;
+		for (int y = 0; y < 32; y++)
+			for (int x = 0; x < 128; x++) {
+				uint16_t a = ((uint16_t *)(nodith.map + y * nodith.b.pitch[0]))[x];
+				uint16_t b = ((uint16_t *)(dith.map + y * dith.b.pitch[0]))[x];
+				diffs += a != b;
+			}
+		allocator.cpu_end(dith.handle);
+		allocator.cpu_end(nodith.handle);
+		CHECK(diffs > 0, "dithering had no effect on RGB565 gradient");
+	}
+
+	// 3. >4x downscaling (8x and 16x) via etnablit_blit
+	{
+		Image src(512, 320, DRM_FORMAT_NV12);
+		src.randomize();
+		for (int div : {8, 16}) {
+			Image dst(512 / div, 320 / div, DRM_FORMAT_RGB565);
+			CHECK(!etnablit_blit(eb, &dst.b, nullptr, &src.b, nullptr, 0,
+					     ETNABLIT_BT709_LIMITED, true, nullptr),
+			      "downscale %dx", div);
+		}
+	}
+
+	// 4. Multi-fd planar YUV420 (3 separate dma-bufs)
+	{
+		Image y_buf(64, 40, DRM_FORMAT_ARGB8888);
+		Image u_buf(64, 40, DRM_FORMAT_ARGB8888);
+		Image v_buf(64, 40, DRM_FORMAT_ARGB8888);
+		y_buf.randomize();
+		u_buf.randomize();
+		v_buf.randomize();
+		etnablit_buffer yuv = {};
+		yuv.width = 64;
+		yuv.height = 40;
+		yuv.format = DRM_FORMAT_YUV420;
+		yuv.modifier = DRM_FORMAT_MOD_LINEAR;
+		yuv.fd[0] = y_buf.b.fd[0];
+		yuv.fd[1] = u_buf.b.fd[0];
+		yuv.fd[2] = v_buf.b.fd[0];
+		yuv.pitch[0] = 64;
+		yuv.pitch[1] = 32;
+		yuv.pitch[2] = 32;
+
+		Image target(64, 40, DRM_FORMAT_ARGB8888);
+		etnablit_layer l = {};
+		l.buffer = &yuv;
+		l.crop = {0, 0, 64, 40};
+		l.dst = {0, 0, 64, 40};
+		l.alpha = 255;
+		l.acquire_fence = -1;
+		etnablit_frame f = {};
+		f.target = &target.b;
+		f.layers = &l;
+		f.num_layers = 1;
+		CHECK(!etnablit_compose(eb, &f, nullptr), "multi-fd YUV420 compose");
+
+		std::vector<uint8_t> want(target.size);
+		allocator.cpu_begin(y_buf.handle, false);
+		allocator.cpu_begin(u_buf.handle, false);
+		allocator.cpu_begin(v_buf.handle, false);
+		Planes planes = {{y_buf.map, u_buf.map, v_buf.map}};
+		ref_render(f, &planes, {{want.data()}});
+		allocator.cpu_end(v_buf.handle);
+		allocator.cpu_end(u_buf.handle);
+		allocator.cpu_end(y_buf.handle);
+		Difference d = compare(target, want, 2, 0);
+		CHECK_SAME(d, "multi-fd YUV420");
+	}
+
+	// 5. RGB565 video scaling + partial damage microbenchmarks
+	{
+		Screen s;
+		Image frame(1280, 720, DRM_FORMAT_NV12), target(1024, 600, DRM_FORMAT_RGB565);
+		frame.randomize();
+		s.layers[1].buffer = &frame.b;
+		s.layers[1].crop = {0, 0, 1280, 720};
+		s.layers[1].dst = {0, 0, 1024, 600};
+		s.frame.target = &target.b;
+		s.frame.layers = &s.layers[1];
+		s.frame.num_layers = 3;
+		const int n = 50;
+		double start = now();
+		for (int i = 0; i < n; i++)
+			CHECK(!etnablit_compose(eb, &s.frame, nullptr), "video rgb565");
+		printf("  1280x720 NV12 to 1024x600 RGB565 + 2 bars: %.2f ms per frame\n",
+		       (now() - start) * 1000 / n);
+
+		etnablit_rect bar_dmg = {0, 552, 1024, 600};
+		s.frame.damage = &bar_dmg;
+		s.frame.num_damage = 1;
+		start = now();
+		for (int i = 0; i < n; i++)
+			CHECK(!etnablit_compose(eb, &s.frame, nullptr), "damage bar");
+		printf("  partial damage (1024x48 bar only): %.2f ms per frame\n",
+		       (now() - start) * 1000 / n);
+	}
+
+	etnablit_close(eb);
+}
+
 int main(int argc, char **argv)
 {
 	double seconds = test_setup(argc, argv);
@@ -894,6 +1040,8 @@ int main(int argc, char **argv)
 	hole();
 	puts("fences");
 	fences();
+	puts("new_features");
+	new_features();
 	puts("contexts_are_separate");
 	contexts_are_separate(seconds);
 	return test_result();

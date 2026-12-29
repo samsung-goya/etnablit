@@ -25,9 +25,10 @@ struct etnablit_caps {
 };
 
 /*
- * A dma-buf image. All planes must be in the dma-buf fd[0]. Unused planes are
- * ignored. The chroma pitch must be the same as the luma pitch for NV12 and NV21,
- * and half of it for YUV420 and YVU420. The luma pitch of these must be at least 32.
+ * A dma-buf image. Planar YUV planes may share fd[0] (leave fd[1]/fd[2] as 0, -1, or
+ * fd[0]) or reside in separate dma-bufs. Unused planes are ignored. The chroma pitch must
+ * be the same as the luma pitch for NV12 and NV21, and half of it for YUV420 and YVU420.
+ * The luma pitch of these must be at least 32.
  */
 struct etnablit_buffer {
 	uint32_t width, height;
@@ -95,6 +96,17 @@ struct etnablit_frame {
 	 * must then have 8 bits of alpha. Costs one more pass over translucent areas.
 	 */
 	bool straight_alpha;
+	/*
+	 * Enable 4x4 hardware ordered dithering when writing to the target (reduces
+	 * banding on RGB565 and 4444 targets at no extra GPU cost).
+	 */
+	bool dither;
+	/*
+	 * Optional dirty regions to redraw, in target pixels. When damage is NULL or
+	 * num_damage is 0, the whole target is redrawn.
+	 */
+	const struct etnablit_rect *damage;
+	uint32_t num_damage;
 };
 
 /* Why a layer cannot be composed. */
@@ -120,7 +132,7 @@ const struct etnablit_caps *etnablit_get_caps(const struct etnablit *eb);
  * -1. verdicts: receives one entry per layer, or NULL. If only some layers fail,
  * draw those some other way and pass the result back in as one more layer.
  *
- * Layers can be enlarged by any factor and shrunk to a quarter in each direction.
+ * Layers can be enlarged by any factor and shrunk up to 16x in each direction.
  */
 bool etnablit_can_compose(struct etnablit *eb, const struct etnablit_frame *frame,
 			  enum etnablit_verdict *verdicts);
@@ -150,6 +162,16 @@ int etnablit_fill(struct etnablit *eb, const struct etnablit_buffer *target,
 int etnablit_copy(struct etnablit *eb, const struct etnablit_buffer *target, int32_t x,
 		  int32_t y, const struct etnablit_buffer *source,
 		  const struct etnablit_rect *rect, int *out_fence_fd);
+
+/*
+ * Scale, rotate, flip and/or colour-convert a single source rectangle into dst_rect.
+ * src_rect: NULL for the whole source. dst_rect: NULL for the whole target.
+ */
+int etnablit_blit(struct etnablit *eb, const struct etnablit_buffer *target,
+		  const struct etnablit_rect *dst_rect,
+		  const struct etnablit_buffer *source,
+		  const struct etnablit_rect *src_rect, uint32_t transform,
+		  enum etnablit_yuv yuv, bool dither, int *out_fence_fd);
 
 #ifdef __cplusplus
 }

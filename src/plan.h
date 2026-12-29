@@ -26,6 +26,11 @@ struct Step {
 	size_t bare = 0;
 };
 
+struct FramePlan {
+	std::vector<Step> steps;
+	std::vector<etnablit_rect> translucent;
+};
+
 // The steps to draw in order, leaving out everything hidden by an opaque layer and
 // a black background behind other layers.
 // Every layer must have passed check_layer().
@@ -33,5 +38,8 @@ std::vector<Step> make_plan(const etnablit_frame &frame);
 
 // The parts of the target that can end up translucent and coloured
 std::vector<etnablit_rect> translucent_parts(const etnablit_frame &frame);
+
+// Builds steps (and translucent parts when frame.straight_alpha is set) from one Grid.
+FramePlan plan_frame(const etnablit_frame &frame);
 
 } // namespace eb2d

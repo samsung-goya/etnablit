@@ -64,11 +64,14 @@ If the display can show the video itself, etnablit only has to draw the UI above
 | | |
 |---|---|
 | RGB | ARGB/XRGB/ABGR/XBGR/RGBA/BGRA8888, RGB565, BGR565, and most 4444 and 1555 formats |
-| YUV (layers only) | NV12, NV21, YUV420, YVU420, YUYV, UYVY; BT.601 or BT.709, limited range |
+| YUV (layers only) | NV12, NV21, YUV420, YVU420, YUYV, UYVY; BT.601 or BT.709, limited range; single or per-plane dma-bufs |
 | Solid colours | yes, also transparent, for example to show a video plane below |
 | Blending | none, premultiplied or coverage, plus an alpha value for the layer |
 | Flips and rotation | all eight combinations |
-| Scaling | enlarge by any factor, shrink to a quarter in each direction |
+| Scaling | enlarge by any factor, shrink up to 16× in each direction (chaining passes beyond 4×) |
+| Dithering | optional 4×4 hardware ordered dithering (`frame.dither`) for RGB565/4444 targets |
+| Damage | optional dirty rectangles (`frame.damage`, `num_damage`) to redraw only changed areas |
+| Helpers | `etnablit_fill()`, `etnablit_copy()`, and `etnablit_blit()` (scale, rotate, YUV, dither) |
 | Layers | up to 32 in a frame |
 
 Limits to plan for:
@@ -84,9 +87,9 @@ Measured on the SM-T110 with `etnablit-demo` and `etnablit-bench`: 4 to 6 layers
 
 | | GPU time per frame | CPU time per frame | On the screen |
 |---|---|---|---|
-| etnablit | 10.7 ms | 0.4 ms | 60 fps |
+| etnablit | 9.7 to 11.0 ms | 0.3 to 0.6 ms | 60 fps |
 | OpenGL ES, layers in the GPU's own layout | 15 ms | 0.8 ms | 60 fps |
-| OpenGL ES, linear layers | 22 to 26 ms | 0.6 to 0.9 ms | 37 fps |
+| OpenGL ES, linear layers | 20 to 26 ms | 0.6 to 0.9 ms | 37 to 50 fps |
 
 For video, the display plane saves the most. Playing a 1572×1080 H.264 film at 24 fps with `etnablit-demo --video`:
 
@@ -98,7 +101,7 @@ For video, the display plane saves the most. Playing a 1572×1080 H.264 film at 
 
 On battery, OpenGL ES in its best case (the second row) pulled the battery voltage down 2.1 to 2.5 times as far below a still screen as etnablit did. That compares only the power for drawing, not for the whole tablet, and comes from one 7-minute run.
 
-What matters most is the number of pixels drawn. Parts of a layer hidden behind an opaque one cost nothing, so use `ETNABLIT_BLEND_NONE` or a format without alpha wherever a layer is opaque. A layer scaled in one direction usually needs one pass, and in both directions two.
+What matters most is the number of pixels drawn. Parts of a layer hidden behind an opaque one cost nothing, so use `ETNABLIT_BLEND_NONE` or a format without alpha wherever a layer is opaque, and pass `frame.damage` when only part of the screen changed (e.g., redrawing a `1024×48` bar takes `0.9 ms` instead of `6.8 ms`). A layer scaled in one direction usually needs one pass, and in both directions two; on GPUs with `ENHANCE_VR` (such as GC1000 rev 5037), etnablit selects 3/5/7/9-tap filtering automatically and uses a 16-bit `RGB565` intermediate scratch buffer for opaque 16-bit targets.
 
 ## Kernel
 

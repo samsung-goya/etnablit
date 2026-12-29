@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <vector>
 
+#include <drm/etnaviv_drm.h>
+
 #include "stream.h"
 
 namespace eb2d {
@@ -60,6 +62,8 @@ private:
 	uint32_t frame_ = 0;
 	Features features_ = {};
 	std::vector<Import> imports_;
+	std::vector<drm_etnaviv_gem_submit_bo> bos_;
+	std::vector<drm_etnaviv_gem_submit_reloc> relocs_;
 };
 
 int fence_merge(int a, int b, int *out);

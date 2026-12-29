@@ -226,6 +226,19 @@ static void known_plans()
 	      parts.size());
 	lay_out(t, 1024, 600, DRM_FORMAT_XRGB8888);
 
+	// damage rects restrict drawing to the dirty regions only
+	l[0] = opaque({0, 0, 1024, 600});
+	f.layers = l.data();
+	f.num_layers = 1;
+	etnablit_rect dmg[2] = {{10, 20, 110, 120}, {500, 300, 600, 350}};
+	f.damage = dmg;
+	f.num_damage = 2;
+	p = make_plan(f);
+	CHECK(p.size() == 1 && p[0].layer == 0 && p[0].rects.size() == 2,
+	      "damage rects: %zu steps, %zu rects", p.size(), p.empty() ? 0 : p[0].rects.size());
+	f.damage = nullptr;
+	f.num_damage = 0;
+
 	// outside the target
 	l[0] = opaque({2000, 0, 2100, 50});
 	f.layers = l.data();
@@ -267,11 +280,12 @@ static void limits()
 	});
 	expect("offset", ETNABLIT_BAD_PITCH, [&](auto &) { b.offset[0] = 4; });
 	expect("4x smaller", ETNABLIT_OK, [](auto &l) { l.dst = {0, 0, 16, 16}; });
-	expect("over 4x smaller", ETNABLIT_BAD_SCALE, [](auto &l) { l.dst = {0, 0, 15, 64}; });
+	expect("16x smaller", ETNABLIT_OK, [](auto &l) { l.dst = {0, 0, 4, 4}; });
+	expect("over 16x smaller", ETNABLIT_BAD_SCALE, [](auto &l) { l.dst = {0, 0, 3, 64}; });
 	expect("rotated scale", ETNABLIT_BAD_SCALE, [](auto &l) {
 		l.transform = ETNABLIT_ROT_90;
 		l.crop.bottom = 16;	// 64 wide becomes 64 high
-		l.dst = {0, 0, 16, 15};
+		l.dst = {0, 0, 16, 3};
 	});
 	expect("blend", ETNABLIT_BAD_BLEND, [](auto &l) { l.blend = (etnablit_blend)3; });
 	expect("transform", ETNABLIT_BAD_TRANSFORM, [](auto &l) { l.transform = 8; });

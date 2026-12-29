@@ -83,16 +83,21 @@ etnablit_verdict check_buffer(const etnablit_buffer &b)
 	return ETNABLIT_OK;
 }
 
+uint64_t plane_end(const etnablit_buffer &b, int plane)
+{
+	const Format *f = find_format(b.format);
+	uint32_t rows = plane ? (b.height + 1) / 2 : b.height;
+	return b.offset[plane] + (uint64_t)(rows - 1) * b.pitch[plane] +
+	       row_bytes(*f, b.width, plane);
+}
+
 uint64_t buffer_end(const etnablit_buffer &b)
 {
 	const Format *f = find_format(b.format);
 	uint64_t end = 0;
 
-	for (int i = 0; i < f->planes; i++) {
-		uint32_t rows = i ? (b.height + 1) / 2 : b.height;
-		end = std::max(end, b.offset[i] + (uint64_t)(rows - 1) * b.pitch[i] +
-					    row_bytes(*f, b.width, i));
-	}
+	for (int i = 0; i < f->planes; i++)
+		end = std::max(end, plane_end(b, i));
 	return end;
 }
 
