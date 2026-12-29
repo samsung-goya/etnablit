@@ -379,16 +379,36 @@ static void random_frames(double seconds)
 			drawn.insert(drawn.end(), part.begin(), part.end());
 			largest = std::max(largest, s.words.size() * 4);
 		}
-		// every planned rectangle in order, maybe with work in scratch in between
+		// every planned rectangle in order, maybe split into vertical strips or with
+		// work in scratch in between
 		auto at = drawn.begin();
 		for (const Step &step : steps)
 			for (const etnablit_rect &want : step.rects) {
-				at = std::find_if(at, drawn.end(), [&](const etnablit_rect &d) {
-					return same({d}, {want});
-				});
-				CHECK(at != drawn.end(), "frame %d: a rectangle is missing", n);
-				if (at != drawn.end())
+				bool found = false;
+				while (at != drawn.end()) {
+					if (at->left == want.left && at->top == want.top &&
+					    at->bottom == want.bottom && at->right <= want.right) {
+						auto cur = at;
+						int32_t covered = want.left;
+						while (cur != drawn.end() &&
+						       cur->left == covered &&
+						       cur->top == want.top &&
+						       cur->bottom == want.bottom &&
+						       cur->right <= want.right) {
+							covered = cur->right;
+							cur++;
+							if (covered == want.right)
+								break;
+						}
+						if (covered == want.right) {
+							at = cur;
+							found = true;
+							break;
+						}
+					}
 					at++;
+				}
+				CHECK(found, "frame %d: a rectangle is missing", n);
 			}
 		// then the correction for straight alpha
 		if (r.frame.straight_alpha) {
