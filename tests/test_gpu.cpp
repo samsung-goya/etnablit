@@ -1050,6 +1050,123 @@ static void new_features()
 	etnablit_close(eb);
 }
 
+static std::vector<uint8_t> contents(Image &im)
+{
+	allocator.cpu_begin(im.handle, false);
+	std::vector<uint8_t> v(im.map, im.map + im.size);
+	allocator.cpu_end(im.handle);
+	return v;
+}
+
+// Drawing a part of an unchanged frame again must not change any pixel
+static void damage_straight_alpha(double seconds)
+{
+	etnablit *eb = open_or_die();
+	int n = 0, translucent = 0;
+
+	for (double end = now() + seconds; now() < end;) {
+		FrameOptions o;
+		o.scaling = o.yuv = false;
+		RandomFrame r(o, 160, 100);
+		if (!r.frame.straight_alpha)
+			continue;
+		n++;
+		std::vector<std::unique_ptr<Image>> images(r.layers.size());
+		for (size_t i = 0; i < r.layers.size(); i++) {
+			if (!r.layers[i].buffer)
+				continue;
+			images[i] = std::make_unique<Image>(r.buffers[i], r.sizes[i]);
+			images[i]->randomize();
+			r.buffers[i] = images[i]->b;
+		}
+		Image t(r.target, r.target_size);
+		const int w = t.b.width, h = t.b.height;
+		etnablit_frame f = r.frame;
+		f.target = &t.b;
+		CHECK(!etnablit_compose(eb, &f, nullptr), "whole frame");
+		const std::vector<uint8_t> before = contents(t);
+		translucent += !plan_frame(f).translucent.empty();
+
+		std::vector<etnablit_rect> damage(pick(1, 3));
+		for (etnablit_rect &d : damage) {
+			d.left = pick(0, w - 1);
+			d.top = pick(0, h - 1);
+			d.right = pick(d.left + 1, w);
+			d.bottom = pick(d.top + 1, h);
+		}
+		f.damage = damage.data();
+		f.num_damage = damage.size();
+		CHECK(!etnablit_compose(eb, &f, nullptr), "damage");
+		const std::vector<uint8_t> after = contents(t);
+
+		int in = 0, out = 0;
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				size_t at = y * t.b.pitch[0] + x * 4;
+				if (!memcmp(&before[at], &after[at], 4))
+					continue;
+				bool hit = false;
+				for (const etnablit_rect &d : damage)
+					hit |= x >= d.left && x < d.right && y >= d.top &&
+					       y < d.bottom;
+				(hit ? in : out)++;
+			}
+		CHECK(!in && !out, "frame %d: %d pixels changed inside the damage, %d outside",
+		      n, in, out);
+	}
+	printf("  %d frames, %d with translucent parts\n", n, translucent);
+	etnablit_close(eb);
+}
+
+// The same image twice, one above the other. Each half must look as if its setting
+// applied to the whole frame.
+static void fast_scale_one_layer(double seconds)
+{
+	etnablit *eb = open_or_die();
+	int n = 0, differ = 0;
+
+	for (double end = now() + seconds; now() < end; n++) {
+		Image s(pick(20, 200), pick(20, 120), kRgbFormats[pick(0, 1)]);
+		s.randomize();
+		// never the size of the source
+		const int w = pick(201, 400), h = pick(30, 200);
+		etnablit_layer l[2] = {};
+		for (int i = 0; i < 2; i++) {
+			l[i].buffer = &s.b;
+			l[i].crop = {0, 0, (float)s.b.width, (float)s.b.height};
+			l[i].dst = {0, i * h, w, i * h + h};
+			l[i].alpha = 255;
+			l[i].acquire_fence = -1;
+		}
+		etnablit_frame f = {};
+		f.layers = l;
+		f.num_layers = 2;
+		auto draw = [&](bool all, bool top, bool bottom) {
+			Image t(w, 2 * h, DRM_FORMAT_XRGB8888);
+			t.set(0);
+			f.target = &t.b;
+			f.fast_scale = all;
+			l[0].fast_scale = top;
+			l[1].fast_scale = bottom;
+			CHECK(!etnablit_compose(eb, &f, nullptr), "compose");
+			const std::vector<uint8_t> v = contents(t);
+			const auto half = v.begin() + t.b.pitch[0] * h;
+			return std::pair(std::vector<uint8_t>(v.begin(), half),
+					 std::vector<uint8_t>(half, half + t.b.pitch[0] * h));
+		};
+		const auto smooth = draw(false, false, false), fast = draw(true, false, false);
+		const auto top = draw(false, true, false), bottom = draw(false, false, true);
+		differ += smooth.first != fast.first;
+		CHECK(top.first == fast.first && top.second == smooth.second, "only the top");
+		CHECK(bottom.first == smooth.first && bottom.second == fast.second,
+		      "only the bottom");
+		CHECK(draw(false, true, true) == fast, "both");
+	}
+	printf("  %d frames\n", n);
+	CHECK(differ, "fast_scale made no difference");
+	etnablit_close(eb);
+}
+
 int main(int argc, char **argv)
 {
 	double seconds = test_setup(argc, argv);
@@ -1092,6 +1209,10 @@ int main(int argc, char **argv)
 	fences();
 	puts("new_features");
 	new_features();
+	puts("damage_straight_alpha");
+	damage_straight_alpha(seconds);
+	puts("fast_scale_one_layer");
+	fast_scale_one_layer(seconds);
 	puts("contexts_are_separate");
 	contexts_are_separate(seconds);
 	return test_result();
