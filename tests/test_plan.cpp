@@ -95,6 +95,51 @@ static void check_translucent(const etnablit_frame &f, Planes drawn, int n)
 		}
 }
 
+// With damage, the plan must be the same as without inside it, and empty elsewhere
+static void check_damage(etnablit_frame f, int n)
+{
+	const int w = f.target->width, h = f.target->height;
+	// How often each step draws each pixel, and last the correction for straight alpha
+	auto paint = [&](const FramePlan &p) {
+		std::vector<std::vector<int>> v(f.num_layers + 2, std::vector<int>(w * h));
+		auto fill = [&](std::vector<int> &out, const etnablit_rect &r) {
+			for (int y = r.top; y < r.bottom; y++)
+				for (int x = r.left; x < r.right; x++)
+					out[y * w + x]++;
+		};
+		for (const Step &s : p.steps)
+			for (const etnablit_rect &r : s.rects)
+				fill(v[s.layer + 1], r);
+		for (const etnablit_rect &r : p.translucent)
+			fill(v.back(), r);
+		return v;
+	};
+	const auto whole = paint(plan_frame(f));
+
+	std::vector<etnablit_rect> damage(pick(1, 4));
+	for (etnablit_rect &d : damage) {
+		d.left = pick(-3, w);
+		d.top = pick(-3, h);
+		d.right = d.left + pick(0, w);
+		d.bottom = d.top + pick(0, h);
+	}
+	f.damage = damage.data();
+	f.num_damage = damage.size();
+	const auto part = paint(plan_frame(f));
+	for (size_t i = 0; i < whole.size(); i++)
+		for (int y = 0; y < h; y++)
+			for (int x = 0; x < w; x++) {
+				bool hit = false;
+				for (const etnablit_rect &d : damage)
+					hit |= inside(d, x, y);
+				const int want = hit ? whole[i][y * w + x] : 0;
+				CHECK(part[i][y * w + x] == want,
+				      "frame %d with damage: %s %zu at %d,%d drawn %d times, expected %d",
+				      n, i + 1 == whole.size() ? "correction" : "layer", i, x, y,
+				      part[i][y * w + x], want);
+			}
+}
+
 static void random_frames(double seconds)
 {
 	int n = 0, steps = 0;
@@ -145,6 +190,7 @@ static void random_frames(double seconds)
 		CHECK(whole == planned, "frame %d looks different when planned", n);
 		if (r.frame.straight_alpha)
 			check_translucent(r.frame, a, n);
+		check_damage(r.frame, n);
 	}
 	printf("  %d frames, %d steps, at most %zu rectangles in one\n", n, steps, most);
 }

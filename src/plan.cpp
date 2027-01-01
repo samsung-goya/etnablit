@@ -201,6 +201,9 @@ std::vector<etnablit_rect> Grid::visible(int bit, Below below) const
 std::vector<etnablit_rect> Grid::translucent(const etnablit_frame &frame) const
 {
 	return select([&](uint64_t cell) {
+		// outside the damage, where the last frame was already corrected
+		if (!cell)
+			return false;
 		// The result is as opaque as the lowest layer in the cell
 		const int lowest = std::countr_zero(cell);
 		const etnablit_layer *l = lowest ? &frame.layers[lowest - 1] : nullptr;
