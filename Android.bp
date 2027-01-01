@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+package {
+    default_applicable_licenses: ["external_etnablit_license"],
+}
+
+license {
+    name: "external_etnablit_license",
+    visibility: [":__subpackages__"],
+    license_kinds: ["SPDX-license-identifier-GPL-2.0-or-later"],
+    license_text: ["LICENSE"],
+}
+
+cc_defaults {
+    name: "etnablit_defaults",
+    cpp_std: "c++20",
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-missing-field-initializers",
+        "-O2",
+    ],
+    local_include_dirs: [
+        "src",
+        "uapi",
+    ],
+}
+
+cc_library_static {
+    name: "libetnablit",
+    defaults: ["etnablit_defaults"],
+    vendor_available: true,
+    host_supported: true,
+    srcs: [
+        "src/api.cpp",
+        "src/device.cpp",
+        "src/emit.cpp",
+        "src/format.cpp",
+        "src/plan.cpp",
+        "src/scale.cpp",
+    ],
+    export_include_dirs: ["include"],
+}
+
+// The CPU renderer of the tests, also for the tests of drm_hwcomposer
+cc_library_static {
+    name: "libetnablit_reference",
+    defaults: ["etnablit_defaults"],
+    host_supported: true,
+    srcs: ["tests/reference.cpp"],
+    export_include_dirs: ["tests"],
+    static_libs: ["libetnablit"],
+    export_static_lib_headers: ["libetnablit"],
+}
+
+cc_binary {
+    name: "etnablit-info",
+    defaults: ["etnablit_defaults"],
+    vendor: true,
+    srcs: ["tools/etnablit-info.cpp"],
+    static_libs: ["libetnablit"],
+}
