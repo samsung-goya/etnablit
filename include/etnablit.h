@@ -79,6 +79,7 @@ struct etnablit_layer {
 	enum etnablit_yuv yuv;
 	uint8_t alpha;			/* for the whole layer; 255 is opaque */
 	int acquire_fence;		/* sync file, or -1 */
+	bool fast_scale;		/* like etnablit_frame.fast_scale, for this layer */
 };
 
 #define ETNABLIT_MAX_LAYERS 32
@@ -111,7 +112,8 @@ struct etnablit_frame {
 	 * Opt-in single-pass hardware stretch blit (STRETCH_BLT / FAST_SCALER) for scaled
 	 * non-rotated RGB layers. Uses nearest-neighbor sampling with no scratch buffer
 	 * (~2-4x faster than the separable filter). YUV and rotated layers automatically
-	 * use the filter engine.
+	 * use the filter engine. Set it for a single layer instead to keep the others smooth,
+	 * for example while a window is being resized.
 	 */
 	bool fast_scale;
 };

@@ -345,7 +345,7 @@ static void emit_pass(Stream &s, const Target &t, const Pass &p, const uint32_t 
 
 static bool can_stretch(const etnablit_layer &l, bool fast_scale, bool fast_scaler)
 {
-	if (!fast_scale || !fast_scaler || !l.buffer || l.transform || is_unscaled(l))
+	if (!(fast_scale || l.fast_scale) || !fast_scaler || !l.buffer || l.transform || is_unscaled(l))
 		return false;
 	if (find_format(l.buffer->format)->yuv)
 		return false;

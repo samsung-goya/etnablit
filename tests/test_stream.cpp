@@ -315,6 +315,29 @@ static void costs()
 		std::string e = check_stream(s, memory);
 		CHECK(e.empty(), "fast_scale: %s", e.c_str());
 	}
+
+	// The same for one of two layers. Only the other one passes through the scratch.
+	std::vector<etnablit_layer> two = {l, l};
+	two[0].dst = {0, 0, 1000, 300};
+	two[1].dst = {0, 300, 1000, 600};
+	two[0].fast_scale = true;
+	f.fast_scale = false;
+	f.layers = two.data();
+	f.num_layers = 2;
+	prep = prepare_frame(f, true);
+	CHECK(prep.scalings.size() == 2 && prep.scalings[0].passes.empty() &&
+	      !prep.scalings[1].passes.empty(), "fast_scale must apply to one layer only");
+	const size_t filtered = prep.scratch_size;
+	memory[2] = filtered;
+	const uint32_t both[] = {1, 1};
+	for (const Stream &s : emit_prepared(f, prep, {0, both, 2, true, nullptr, true})) {
+		std::string e = check_stream(s, memory);
+		CHECK(e.empty(), "fast_scale for one layer: %s", e.c_str());
+	}
+	two[1].fast_scale = true;
+	CHECK(filtered && !prepare_frame(f, true).scratch_size, "both stretched");
+	// a GPU without the feature filters them
+	CHECK(prepare_frame(f, false).scratch_size, "no FAST_SCALER");
 }
 
 static bool same(const std::vector<etnablit_rect> &a, const std::vector<etnablit_rect> &b)

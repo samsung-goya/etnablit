@@ -68,7 +68,7 @@ If the display can show the video itself, etnablit only has to draw the UI above
 | Solid colours | yes, also transparent, for example to show a video plane below |
 | Blending | none, premultiplied or coverage, plus an alpha value for the layer |
 | Flips and rotation | all eight combinations |
-| Scaling | enlarge by any factor, shrink up to 16× in each direction (chaining passes beyond 4×); optional single-pass `STRETCH_BLT` (`frame.fast_scale`) for non-rotated RGB layers (~4× faster, nearest-neighbor, 0 scratch) |
+| Scaling | enlarge by any factor, shrink up to 16× in each direction (chaining passes beyond 4×); optional single-pass `STRETCH_BLT` (`fast_scale` in the frame or a layer) for non-rotated RGB layers (~4× faster, nearest-neighbor, 0 scratch) |
 | Dithering | optional 4×4 hardware ordered dithering (`frame.dither`) for RGB565/4444 targets |
 | Damage | optional dirty rectangles (`frame.damage`, `num_damage`) to redraw only changed areas |
 | Helpers | `etnablit_fill()`, `etnablit_copy()`, and `etnablit_blit()` (scale, rotate, YUV, dither) |
